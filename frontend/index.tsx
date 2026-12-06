@@ -168,6 +168,40 @@ const SettingsContent = () => {
       />
 
       <ToggleField
+        label="开启「🛡 防压价跳过」（跳过少量异常低价卖单）"
+        description="检测到卖单前几件明显低于主力档位时，自动跳过压价档改按主力参考价定价（关闭时仍会显示疑似压价提醒与卖单深度）"
+        checked={settings.antiUndercutSkip}
+        disabled={!loaded}
+        onChange={(checked) => updateSettings({ antiUndercutSkip: checked })}
+      />
+
+      <SliderField
+        label="压价判定：前排最大挂单件数"
+        description="前排累计挂单数量不超过该值且价差达标时，判定为疑似压价（默认 3 件）"
+        value={settings.antiUndercutMaxQty}
+        min={1}
+        max={20}
+        step={1}
+        showValue
+        valueSuffix=" 件"
+        disabled={!loaded}
+        onChange={(val) => updateSettings({ antiUndercutMaxQty: val })}
+      />
+
+      <SliderField
+        label="压价判定：最小价差百分比"
+        description="前排最低价低于紧邻主力档位达到该比例时，判定为疑似压价（默认 5%）"
+        value={settings.antiUndercutMinGapPercent}
+        min={1}
+        max={50}
+        step={1}
+        showValue
+        valueSuffix=" %"
+        disabled={!loaded}
+        onChange={(val) => updateSettings({ antiUndercutMinGapPercent: val })}
+      />
+
+      <ToggleField
         label="强制整数上架（去小数）"
         description="开启后自动将提交给 Steam 的实收价对齐到整数货币单位（适合卢比 INR / 卢布 RUB 等区域减少小数取整偏差）"
         checked={settings.roundToWholeUnits}

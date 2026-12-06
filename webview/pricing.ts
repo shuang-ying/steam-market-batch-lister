@@ -3,8 +3,15 @@ import type {
   CustomPriceMode,
   MarketPriceQuote,
   PricingStrategy,
+  SellOrderLevel,
+  UndercutAnalysis,
   WalletFeeConfig,
 } from './types';
+
+export interface UndercutDetectOptions {
+  maxQty: number;
+  minGapPercent: number;
+}
 
 export interface CustomPriceOptions {
   mode: CustomPriceMode;
@@ -12,6 +19,9 @@ export interface CustomPriceOptions {
   offsetCents: number;
   percent: number;
   roundToWholeUnits?: boolean;
+  antiUndercutSkip?: boolean;
+  antiUndercutMaxQty?: number;
+  antiUndercutMinGapPercent?: number;
 }
 
 export interface CurrencyMetaEntry {
@@ -228,6 +238,179 @@ export function calculateSellerReceivesFromBuyerPays(
 }
 
 /**
+ * Parses Steam's `itemordershistogram` `sell_order_graph` tuples `[priceMajor, cumulativeQty, label]`
+ * into structured price tiers with per-tier and cumulative quantities.
+ */
+export function parseSellOrderGraph(rawGraph: unknown, maxLevels = 8): SellOrderLevel[] {
+  if (!Array.isArray(rawGraph)) return [];
+  const levels: SellOrderLevel[] = [];
+  let prevCum = 0;
+
+  for (const entry of rawGraph) {
+    if (levels.length >= maxLevels) break;
+    if (!Array.isArray(entry) || entry.length < 2) continue;
+    const priceMajor = Number(entry[0]);
+    const cumQty = Math.floor(Number(entry[1]));
+    if (!Number.isFinite(priceMajor) || priceMajor <= 0 || !Number.isFinite(cumQty) || cumQty <= 0) {
+      continue;
+    }
+    const priceCents = Math.round(priceMajor * 100);
+    const tierQty = Math.max(1, cumQty - prevCum);
+    levels.push({
+      priceCents,
+      tierQty,
+      cumulativeQty: cumQty,
+    });
+    prevCum = cumQty;
+  }
+
+  return levels;
+}
+
+/**
+ * Detects suspected price suppression (undercutting / bait listings):
+ * 1) Orderbook mode: checks if the first `<= maxQty` items are priced >= `minGapPercent`%
+ *    below the next main price tier (ignoring tiny 1-2 cent rounding ticks on penny items).
+ * 2) Median fallback (non-commodity items without sell_order_graph): flags if lowestSellCents
+ *    is significantly below 24h medianCents (>= max(minGapPercent, 8)%).
+ */
+export function detectPriceUndercut(
+  quote: MarketPriceQuote | null,
+  wallet: WalletFeeConfig,
+  options?: UndercutDetectOptions,
+): UndercutAnalysis | null {
+  if (!quote || quote.lowestSellCents === null || quote.lowestSellCents <= 0) {
+    return null;
+  }
+
+  const maxQty = Math.max(1, Math.min(20, Math.round(options?.maxQty ?? 3)));
+  const minGapPct = Math.max(1, Math.min(50, options?.minGapPercent ?? 5));
+  const minAbsDiff = wallet.zeroDecimal ? 100 : 3;
+
+  const levels = quote.sellOrderLevels;
+  if (Array.isArray(levels) && levels.length >= 2) {
+    const lowest = levels[0].priceCents;
+    let anchorIdx: number | null = null;
+
+    for (let i = 0; i < levels.length - 1; i += 1) {
+      const cumBeforeNext = levels[i].cumulativeQty;
+      if (cumBeforeNext > maxQty) {
+        break;
+      }
+      const nextPrice = levels[i + 1].priceCents;
+      if (nextPrice <= lowest) continue;
+
+      const dropFromNext = ((nextPrice - lowest) / nextPrice) * 100;
+      const stepDrop = ((nextPrice - levels[i].priceCents) / nextPrice) * 100;
+
+      if (
+        nextPrice - lowest >= minAbsDiff &&
+        (dropFromNext >= minGapPct || stepDrop >= minGapPct)
+      ) {
+        anchorIdx = i + 1;
+      }
+    }
+
+    if (anchorIdx !== null) {
+      const anchorPrice = levels[anchorIdx].priceCents;
+      const undercutQty = levels[anchorIdx - 1].cumulativeQty;
+      const dropPercent = Math.round(((anchorPrice - lowest) / anchorPrice) * 1000) / 10;
+      return {
+        detected: true,
+        source: 'orderbook',
+        lowestPriceCents: lowest,
+        anchorPriceCents: anchorPrice,
+        undercutQty,
+        dropPercent,
+        anchorTierIndex: anchorIdx,
+      };
+    }
+    return null;
+  }
+
+  // Fallback for non-commodity items without sell_order_graph: compare against 24h median price
+  if (quote.medianCents !== null && quote.medianCents > quote.lowestSellCents) {
+    const effectiveMinGap = Math.max(minGapPct, 8);
+    const diff = quote.medianCents - quote.lowestSellCents;
+    const dropPercent = Math.round((diff / quote.medianCents) * 1000) / 10;
+    if (diff >= minAbsDiff && dropPercent >= effectiveMinGap) {
+      return {
+        detected: true,
+        source: 'median',
+        lowestPriceCents: quote.lowestSellCents,
+        anchorPriceCents: quote.medianCents,
+        undercutQty: null,
+        dropPercent,
+        anchorTierIndex: null,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Returns the reference lowest sell price to use for pricing strategies:
+ * If antiUndercutSkip is enabled and orderbook undercut is detected, returns the main anchor tier price.
+ */
+export function getEffectiveLowestSellCents(
+  quote: MarketPriceQuote | null,
+  wallet: WalletFeeConfig,
+  customOptions?: CustomPriceOptions,
+): number | null {
+  if (!quote || quote.lowestSellCents === null) return null;
+  if (customOptions?.antiUndercutSkip) {
+    const undercut = detectPriceUndercut(quote, wallet, {
+      maxQty: customOptions.antiUndercutMaxQty ?? 3,
+      minGapPercent: customOptions.antiUndercutMinGapPercent ?? 5,
+    });
+    if (undercut && undercut.source === 'orderbook') {
+      return undercut.anchorPriceCents;
+    }
+  }
+  return quote.lowestSellCents;
+}
+
+/**
+ * Formats a human-readable hover tooltip showing top 5 sell orderbook depth tiers.
+ */
+export function formatSellDepthTooltip(
+  quote: MarketPriceQuote | null,
+  wallet: WalletFeeConfig,
+  undercut: UndercutAnalysis | null,
+): string {
+  if (!quote) return '尚未查价';
+
+  const lines: string[] = [];
+  const levels = quote.sellOrderLevels;
+  if (Array.isArray(levels) && levels.length > 0) {
+    lines.push('卖单深度（价格 × 数量）：');
+    const top = levels.slice(0, 5);
+    top.forEach((lv, idx) => {
+      let tag = '';
+      if (undercut?.source === 'orderbook' && undercut.anchorTierIndex !== null) {
+        if (idx < undercut.anchorTierIndex) {
+          tag = '  ← 疑似压价';
+        } else if (idx === undercut.anchorTierIndex) {
+          tag = '  ← 主力参考档';
+        }
+      }
+      lines.push(`#${idx + 1}  ${formatCents(lv.priceCents, wallet)} × ${lv.tierQty} 件${tag}`);
+    });
+  } else {
+    lines.push(`最低卖价：${formatCents(quote.lowestSellCents, wallet)}`);
+    if (quote.medianCents !== null) {
+      lines.push(`近期成交中位价：${formatCents(quote.medianCents, wallet)}`);
+    }
+    if (undercut?.source === 'median') {
+      lines.push(`⚠ 当前最低卖价低于中位价 ${undercut.dropPercent.toFixed(1)}%`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
  * Computes the target listing price for a given strategy and quote.
  * Returns null if the quote doesn't contain the required price for the selected strategy.
  */
@@ -256,6 +439,7 @@ export function resolveStrategyPrice(
 
   const step = getUnitStep(wallet, forceWhole);
   const minBuyer = getMinimumBuyerPriceCents(publisherFeePercent, wallet, forceWhole);
+  const effectiveLowestSell = getEffectiveLowestSellCents(quote, wallet, customOptions);
 
   if (strategy === 'custom' && customOptions) {
     switch (customOptions.mode) {
@@ -282,17 +466,17 @@ export function resolveStrategyPrice(
         );
       }
       case 'offset_lowest_sell': {
-        if (!quote || quote.lowestSellCents === null) return null;
+        if (effectiveLowestSell === null) return null;
         const target = Math.max(
           minBuyer,
-          Math.round(quote.lowestSellCents + customOptions.offsetCents),
+          Math.round(effectiveLowestSell + customOptions.offsetCents),
         );
         return calculateSellerReceivesFromBuyerPays(target, publisherFeePercent, wallet, forceWhole);
       }
       case 'percent_lowest_sell': {
-        if (!quote || quote.lowestSellCents === null) return null;
+        if (effectiveLowestSell === null) return null;
         if (!Number.isFinite(customOptions.percent) || customOptions.percent <= 0) return null;
-        const scaled = Math.round((quote.lowestSellCents * customOptions.percent) / 100);
+        const scaled = Math.round((effectiveLowestSell * customOptions.percent) / 100);
         const target = Math.max(minBuyer, scaled);
         return calculateSellerReceivesFromBuyerPays(target, publisherFeePercent, wallet, forceWhole);
       }
@@ -307,11 +491,11 @@ export function resolveStrategyPrice(
 
   switch (strategy) {
     case 'lowest_sell':
-      targetBuyer = quote.lowestSellCents;
+      targetBuyer = effectiveLowestSell;
       break;
     case 'lowest_sell_minus_1':
-      if (quote.lowestSellCents !== null) {
-        targetBuyer = Math.max(minBuyer, quote.lowestSellCents - step);
+      if (effectiveLowestSell !== null) {
+        targetBuyer = Math.max(minBuyer, effectiveLowestSell - step);
       }
       break;
     case 'highest_buy':

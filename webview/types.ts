@@ -41,6 +41,12 @@ export interface PluginSettings {
   roundToWholeUnits: boolean;
   /** Optional manual override for exchange rate to CNY (0 = auto daily fetch) */
   manualFxRateToCny: number;
+  /** Auto-skip low-volume undercut/bait sell tiers when pricing off lowest sell */
+  antiUndercutSkip: boolean;
+  /** Max cumulative items in front tiers to consider as price suppression bait (default 3) */
+  antiUndercutMaxQty: number;
+  /** Min percentage gap between bait tier and main tier to flag as undercut (default 5%) */
+  antiUndercutMinGapPercent: number;
   skipModified: boolean;
   /** Threshold in minor currency units (e.g. 10000 = ¥100.00). 0 disables warning. */
   highValueThresholdCents: number;
@@ -66,6 +72,9 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   lowPriceWarnPercent: 70,
   roundToWholeUnits: false,
   manualFxRateToCny: 0,
+  antiUndercutSkip: true,
+  antiUndercutMaxQty: 3,
+  antiUndercutMinGapPercent: 5,
   skipModified: true,
   highValueThresholdCents: 10000,
   keepOneDuplicate: false,
@@ -116,6 +125,29 @@ export interface InventoryAssetItem {
   modifierHints: string[];
 }
 
+export interface SellOrderLevel {
+  /** Buyer-pays price in minor currency units (cents) */
+  priceCents: number;
+  /** Quantity specifically at this price tier */
+  tierQty: number;
+  /** Cumulative quantity at or below this price */
+  cumulativeQty: number;
+}
+
+export interface UndercutAnalysis {
+  detected: boolean;
+  source: 'orderbook' | 'median';
+  lowestPriceCents: number;
+  /** Anchor/main market price after skipping low-volume undercut tiers (or median price) */
+  anchorPriceCents: number;
+  /** Number of low-volume items below anchor tier (orderbook only) */
+  undercutQty: number | null;
+  /** How many percent cheaper the lowest listing is compared to anchorPriceCents */
+  dropPercent: number;
+  /** Index of the anchor tier in sellOrderLevels (orderbook only) */
+  anchorTierIndex: number | null;
+}
+
 export interface MarketPriceQuote {
   /** Lowest current sell order (buyer pays) in minor currency units (cents). */
   lowestSellCents: number | null;
@@ -123,6 +155,8 @@ export interface MarketPriceQuote {
   highestBuyCents: number | null;
   /** Median price from priceoverview if available, in minor currency units. */
   medianCents: number | null;
+  /** Top sell orderbook tiers extracted from itemordershistogram sell_order_graph */
+  sellOrderLevels?: SellOrderLevel[];
   volume?: string;
   source: 'histogram' | 'overview' | 'hybrid';
   fetchedAt: number;

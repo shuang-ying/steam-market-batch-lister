@@ -42,8 +42,10 @@ import {
   centsToCnyYuan,
   centsToInputValue,
   createWalletFeeConfig,
+  detectPriceUndercut,
   formatCents,
   formatCnyYuan,
+  formatSellDepthTooltip,
   getStrategyLabel,
   inputValueToCents,
   resolveStrategyPrice,
@@ -316,6 +318,16 @@ export class BatchListerUI {
             <input type="checkbox" id="smbl-opt-whole-units" />
             整数上架
           </label>
+          <span style="display:inline-flex;align-items:center;gap:4px;" title="检测到卖单前几件挂单价格显著偏低（疑似压价）时，自动跳过压价档改按主力卖价计算">
+            <label class="smbl-check-label">
+              <input type="checkbox" id="smbl-opt-anti-undercut" />
+              <strong style="color:#fbbf24;">🛡 防压价跳过</strong>
+            </label>
+            ≤
+            <input type="number" min="1" max="20" step="1" class="smbl-mini-input" style="width:42px;" id="smbl-opt-undercut-qty" />
+            件且低
+            <input type="number" min="1" max="50" step="1" class="smbl-mini-input" style="width:44px;" id="smbl-opt-undercut-gap" />%
+          </span>
         </div>
 
         <div class="smbl-body">
@@ -326,7 +338,7 @@ export class BatchListerUI {
                   <th style="width: 34px; text-align: center;">选</th>
                   <th>物品名称（可上架）</th>
                   <th style="width: 104px;">上架 / 库存</th>
-                  <th style="width: 82px;">最低卖价</th>
+                  <th style="width: 96px;">最低卖价</th>
                   <th style="width: 82px;">最高求购</th>
                   <th style="width: 116px;">买家付(上架价)</th>
                   <th style="width: 92px;">预计实收</th>
@@ -730,6 +742,40 @@ export class BatchListerUI {
       this.renderSummary();
     });
 
+    $<HTMLInputElement>('smbl-opt-anti-undercut').addEventListener('change', (e) => {
+      if (!this.settings) return;
+      this.settings.antiUndercutSkip = (e.target as HTMLInputElement).checked;
+      void saveSettings(this.settings);
+      this.addLog(
+        'info',
+        this.settings.antiUndercutSkip
+          ? `已开启「🛡 防压价跳过」（前 ≤ ${this.settings.antiUndercutMaxQty} 件且低 ≥ ${this.settings.antiUndercutMinGapPercent}% 时按主力档定价）`
+          : '已关闭防压价自动跳过（仍会标出疑似压价提示与卖单深度）',
+      );
+      this.renderTable();
+      this.renderSummary();
+    });
+
+    $<HTMLInputElement>('smbl-opt-undercut-qty').addEventListener('change', (e) => {
+      if (!this.settings) return;
+      const qty = Math.max(1, Math.min(20, parseInt((e.target as HTMLInputElement).value, 10) || 3));
+      this.settings.antiUndercutMaxQty = qty;
+      (e.target as HTMLInputElement).value = String(qty);
+      void saveSettings(this.settings);
+      this.renderTable();
+      this.renderSummary();
+    });
+
+    $<HTMLInputElement>('smbl-opt-undercut-gap').addEventListener('change', (e) => {
+      if (!this.settings) return;
+      const gap = Math.max(1, Math.min(50, parseInt((e.target as HTMLInputElement).value, 10) || 5));
+      this.settings.antiUndercutMinGapPercent = gap;
+      (e.target as HTMLInputElement).value = String(gap);
+      void saveSettings(this.settings);
+      this.renderTable();
+      this.renderSummary();
+    });
+
     $<HTMLInputElement>('smbl-opt-skip-mod').addEventListener('change', (e) => {
       if (!this.settings) return;
       this.settings.skipModified = (e.target as HTMLInputElement).checked;
@@ -1054,7 +1100,18 @@ export class BatchListerUI {
       offsetCents: this.settings.customOffsetCents,
       percent: this.settings.customPercent,
       roundToWholeUnits: this.settings.roundToWholeUnits,
+      antiUndercutSkip: this.settings.antiUndercutSkip,
+      antiUndercutMaxQty: this.settings.antiUndercutMaxQty,
+      antiUndercutMinGapPercent: this.settings.antiUndercutMinGapPercent,
     };
+  }
+
+  private getGroupUndercut(group: ItemGroup) {
+    if (!this.settings || !group.quote) return null;
+    return detectPriceUndercut(group.quote, this.wallet, {
+      maxQty: this.settings.antiUndercutMaxQty,
+      minGapPercent: this.settings.antiUndercutMinGapPercent,
+    });
   }
 
   private getEffectiveFxRate(): number | null {
@@ -1135,7 +1192,8 @@ export class BatchListerUI {
     }
 
     const entries = Array.from(uniqueKeyToGroups.values());
-    const includeBuyOrder = this.settings.strategy === 'highest_buy' || forceRefresh;
+    // Always fetch orderbook histogram so we get lowest sell + highest buy + sell_order_graph for anti-undercut detection
+    const includeBuyOrder = true;
 
     this.isRunningTask = 'pricing';
     this.isPaused = false;
@@ -1144,14 +1202,12 @@ export class BatchListerUI {
 
     this.progressCurrent = 0;
     this.progressTotal = entries.length;
-    this.progressLabel = includeBuyOrder
-      ? '正在批量查价（含最低卖价 + 最高求购）...'
-      : '正在批量查价（最低卖价）...';
+    this.progressLabel = '正在批量查价（含卖单深度与求购）...';
     this.renderTaskControls();
 
     this.addLog(
       'info',
-      `开始批量查价：共 ${entries.length} 种唯一物品（模式：${includeBuyOrder ? '完整挂单簿' : '快速最低价'}，间隔 ${this.settings.priceDelayMs}ms）`,
+      `开始批量查价：共 ${entries.length} 种唯一物品（完整挂单簿 · 含防压价深度分析，间隔 ${this.settings.priceDelayMs}ms）`,
     );
 
     let successCount = 0;
@@ -1189,6 +1245,23 @@ export class BatchListerUI {
           for (const g of groupBatch) {
             g.quote = quote;
             g.priceStatus = 'ready';
+          }
+          const detectedUndercut = detectPriceUndercut(quote, this.wallet, {
+            maxQty: this.settings.antiUndercutMaxQty,
+            minGapPercent: this.settings.antiUndercutMinGapPercent,
+          });
+          if (detectedUndercut) {
+            if (detectedUndercut.source === 'orderbook') {
+              this.addLog(
+                'warn',
+                `[疑似压价] ${sample.displayName}：最低 ${formatCents(detectedUndercut.lowestPriceCents, this.wallet)}（仅 ${detectedUndercut.undercutQty} 件），主力档 ${formatCents(detectedUndercut.anchorPriceCents, this.wallet)}（低 ${detectedUndercut.dropPercent.toFixed(1)}%）${this.settings.antiUndercutSkip ? ' → 已自动按主力档定价' : ''}`,
+              );
+            } else {
+              this.addLog(
+                'warn',
+                `[低于中位价] ${sample.displayName}：最低 ${formatCents(detectedUndercut.lowestPriceCents, this.wallet)}，近期中位价 ${formatCents(detectedUndercut.anchorPriceCents, this.wallet)}（低 ${detectedUndercut.dropPercent.toFixed(1)}%）`,
+              );
+            }
           }
           successCount += 1;
           consecutive429 = 0;
@@ -1294,12 +1367,21 @@ export class BatchListerUI {
     missingPriceGroups: ItemGroup[];
     modifiedCount: number;
     highValueCount: number;
+    undercutSkippedCount: number;
+    undercutRiskItems: Array<{ name: string; lowestCents: number; anchorCents: number; dropPercent: number; qtyText: string }>;
     abnormalLowItems: Array<{ name: string; buyerPaysCents: number; lowestSellCents: number; ratioPercent: number }>;
     totalBuyerCents: number;
     totalSellerCents: number;
   } {
     const plan: FailedSellItem[] = [];
     const missingPriceGroups: ItemGroup[] = [];
+    const undercutRiskItems: Array<{
+      name: string;
+      lowestCents: number;
+      anchorCents: number;
+      dropPercent: number;
+      qtyText: string;
+    }> = [];
     const abnormalLowItems: Array<{
       name: string;
       buyerPaysCents: number;
@@ -1308,11 +1390,18 @@ export class BatchListerUI {
     }> = [];
     let modifiedCount = 0;
     let highValueCount = 0;
+    let undercutSkippedCount = 0;
     let totalBuyerCents = 0;
     let totalSellerCents = 0;
 
     const threshold = this.settings?.highValueThresholdCents ?? 10000;
     const lowWarnPct = this.settings?.lowPriceWarnPercent ?? 70;
+    const strategyUsesLowest =
+      this.settings?.strategy === 'lowest_sell' ||
+      this.settings?.strategy === 'lowest_sell_minus_1' ||
+      (this.settings?.strategy === 'custom' &&
+        (this.settings.customPriceMode === 'offset_lowest_sell' ||
+          this.settings.customPriceMode === 'percent_lowest_sell'));
 
     for (const group of this.groups) {
       if (!group.selected) continue;
@@ -1325,6 +1414,24 @@ export class BatchListerUI {
       const qty = Math.max(1, Math.min(group.assets.length, group.quantityToSell));
       if (group.hasModifier) modifiedCount += qty;
       if (threshold > 0 && calc.buyerPaysCents >= threshold) highValueCount += qty;
+
+      const undercut = this.getGroupUndercut(group);
+      if (undercut && group.manualBuyerPriceCents === null && strategyUsesLowest) {
+        if (undercut.source === 'orderbook' && this.settings?.antiUndercutSkip) {
+          undercutSkippedCount += 1;
+        } else {
+          undercutRiskItems.push({
+            name: group.displayName,
+            lowestCents: undercut.lowestPriceCents,
+            anchorCents: undercut.anchorPriceCents,
+            dropPercent: undercut.dropPercent,
+            qtyText:
+              undercut.source === 'orderbook' && undercut.undercutQty !== null
+                ? `前${undercut.undercutQty}件压价`
+                : '低于中位价',
+          });
+        }
+      }
 
       const lowCheck = checkAbnormalLowPrice(calc.buyerPaysCents, group.quote, lowWarnPct);
       if (lowCheck) {
@@ -1369,6 +1476,8 @@ export class BatchListerUI {
       missingPriceGroups,
       modifiedCount,
       highValueCount,
+      undercutSkippedCount,
+      undercutRiskItems,
       abnormalLowItems,
       totalBuyerCents,
       totalSellerCents,
@@ -1486,6 +1595,25 @@ export class BatchListerUI {
               已填成本合计：<strong>${escapeHtml(formatCnyYuan(costCoveredCostCny))}</strong> ｜
               对应实收：<strong>${escapeHtml(formatCnyYuan(costCoveredSellerCny))}</strong> ｜
               综合余额率：<strong class="${overallRatio.ratio <= 0.72 ? 'smbl-ratio-good' : overallRatio.ratio <= 0.85 ? 'smbl-ratio-mid' : 'smbl-ratio-warn'}">${overallRatio.formatted}</strong>
+            </div>`
+          : ''
+      }
+      ${
+        summary.undercutSkippedCount > 0
+          ? `<div style="margin-top:6px;font-size:12px;color:#86efac;">🛡 防压价已生效：自动跳过 ${summary.undercutSkippedCount} 组疑似压价挂单，已按主力参考档定价。</div>`
+          : ''
+      }
+      ${
+        summary.undercutRiskItems.length > 0
+          ? `<div style="margin-top:8px;padding:8px 10px;border-radius:4px;background:rgba(217,119,6,0.18);border:1px solid rgba(251,191,36,0.55);color:#fde68a;">
+              <div><strong>⚠ 疑似压价提醒（共 ${summary.undercutRiskItems.length} 组当前按低价档挂出，请留意）：</strong></div>
+              ${summary.undercutRiskItems
+                .slice(0, 6)
+                .map(
+                  (it) =>
+                    `<div style="font-size:12px;margin-top:2px;">• ${escapeHtml(it.name)}：最低 ${escapeHtml(formatCents(it.lowestCents, this.wallet))}（${escapeHtml(it.qtyText)}，比主力/中位 ${escapeHtml(formatCents(it.anchorCents, this.wallet))} 低 ${it.dropPercent.toFixed(1)}%）</div>`,
+                )
+                .join('')}
             </div>`
           : ''
       }
@@ -1775,6 +1903,9 @@ export class BatchListerUI {
     const restMax = document.getElementById('smbl-opt-rest-max') as HTMLInputElement | null;
     const lowWarn = document.getElementById('smbl-opt-low-warn') as HTMLInputElement | null;
     const wholeUnits = document.getElementById('smbl-opt-whole-units') as HTMLInputElement | null;
+    const antiUndercut = document.getElementById('smbl-opt-anti-undercut') as HTMLInputElement | null;
+    const undercutQty = document.getElementById('smbl-opt-undercut-qty') as HTMLInputElement | null;
+    const undercutGap = document.getElementById('smbl-opt-undercut-gap') as HTMLInputElement | null;
     const skipMod = document.getElementById('smbl-opt-skip-mod') as HTMLInputElement | null;
     const keepOne = document.getElementById('smbl-opt-keep-one') as HTMLInputElement | null;
     const threshold = document.getElementById('smbl-opt-threshold') as HTMLInputElement | null;
@@ -1791,6 +1922,9 @@ export class BatchListerUI {
     if (restMax) restMax.value = String(this.settings.batchRestMaxSec);
     if (lowWarn) lowWarn.value = String(this.settings.lowPriceWarnPercent);
     if (wholeUnits) wholeUnits.checked = this.settings.roundToWholeUnits;
+    if (antiUndercut) antiUndercut.checked = this.settings.antiUndercutSkip;
+    if (undercutQty) undercutQty.value = String(this.settings.antiUndercutMaxQty);
+    if (undercutGap) undercutGap.value = String(this.settings.antiUndercutMinGapPercent);
     if (skipMod) skipMod.checked = this.settings.skipModified;
     if (keepOne) keepOne.checked = this.settings.keepOneDuplicate;
     if (threshold) threshold.value = String(Math.round(this.settings.highValueThresholdCents / 100));
@@ -2008,9 +2142,32 @@ export class BatchListerUI {
               ? '未查'
               : formatCents(g.quote?.highestBuyCents, this.wallet);
 
+        const undercut = this.getGroupUndercut(g);
+        const depthTooltip = formatSellDepthTooltip(g.quote, this.wallet, undercut);
+        const undercutSkipped = Boolean(
+          undercut &&
+            undercut.source === 'orderbook' &&
+            this.settings?.antiUndercutSkip &&
+            g.manualBuyerPriceCents === null,
+        );
+
         const badges: string[] = [];
         if (g.commodity && g.assets.length > 1) {
           badges.push(`<span class="smbl-badge smbl-badge-ok" title="支持 Steam 官方批量出售 /market/multisell">大宗</span>`);
+        }
+        if (undercut) {
+          if (undercut.source === 'orderbook') {
+            const label = undercutSkipped
+              ? `🛡 已避压价(前${undercut.undercutQty}件低${undercut.dropPercent.toFixed(0)}%)`
+              : `⚠ 疑似压价(前${undercut.undercutQty}件低${undercut.dropPercent.toFixed(0)}%)`;
+            badges.push(
+              `<span class="smbl-badge ${undercutSkipped ? 'smbl-badge-ok' : 'smbl-badge-warn'}" title="${escapeHtml(depthTooltip)}">${escapeHtml(label)}</span>`,
+            );
+          } else {
+            badges.push(
+              `<span class="smbl-badge smbl-badge-warn" title="${escapeHtml(depthTooltip)}">⚠ 低于中位价(-${undercut.dropPercent.toFixed(0)}%)</span>`,
+            );
+          }
         }
         if (g.hasModifier) {
           badges.push(`<span class="smbl-badge smbl-badge-warn">⚠ ${escapeHtml(g.modifierHints.join('/'))}</span>`);
@@ -2056,7 +2213,18 @@ export class BatchListerUI {
                 <span class="smbl-muted">/ ${g.assets.length}</span>
               </div>
             </td>
-            <td class="smbl-num smbl-price-sell">${escapeHtml(lowestSellText)}</td>
+            <td class="smbl-num smbl-depth-cell" title="${escapeHtml(depthTooltip)}">
+              <div class="smbl-price-sell${undercutSkipped ? ' smbl-price-struck' : ''}">${escapeHtml(lowestSellText)}</div>
+              ${
+                undercut
+                  ? `<div class="smbl-anchor-sub${undercutSkipped ? ' smbl-anchor-active' : ''}">${
+                      undercut.source === 'orderbook'
+                        ? `主力 ${escapeHtml(formatCents(undercut.anchorPriceCents, this.wallet))}`
+                        : `中位 ${escapeHtml(formatCents(undercut.anchorPriceCents, this.wallet))}`
+                    }</div>`
+                  : ''
+              }
+            </td>
             <td class="smbl-num smbl-price-buy">${escapeHtml(highestBuyText)}</td>
             <td class="smbl-num">
               <div>

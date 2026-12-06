@@ -35,8 +35,11 @@ import {
   calculateSellerReceivesFromBuyerPays,
   centsToCnyYuan,
   createWalletFeeConfig,
+  detectPriceUndercut,
   formatCents,
   formatCnyYuan,
+  formatSellDepthTooltip,
+  parseSellOrderGraph,
   parseSteamPriceToCents,
   resolveStrategyPrice,
 } from '../webview/pricing.ts';
@@ -559,4 +562,107 @@ test('Listing history snapshot creation, stats aggregation, sanitization, and UT
   assert.ok(csv.includes('"Anarchist, ""Special"""'));
   assert.ok(csv.includes('最低卖价 -0.01'));
   assert.ok(!csv.includes('上架状态'));
+});
+
+test('Anti-undercut detection: orderbook bait, multi-tier bait, real crash, penny guard, median fallback, and auto-skip pricing', () => {
+  // 1. Classic bait: 2 items at ¥9.00 while main tier is ¥10.00 (16 items)
+  const levels = parseSellOrderGraph([
+    [9.0, 2, '2 for ¥9.00'],
+    [10.0, 18, '18 for ¥10.00'],
+    [10.05, 35, '35 for ¥10.05'],
+  ]);
+  assert.equal(levels.length, 3);
+  assert.equal(levels[0].tierQty, 2);
+  assert.equal(levels[1].tierQty, 16);
+
+  const baitQuote = {
+    lowestSellCents: 900,
+    highestBuyCents: 850,
+    medianCents: 990,
+    sellOrderLevels: levels,
+    source: 'histogram' as const,
+    fetchedAt: Date.now(),
+  };
+
+  const detected = detectPriceUndercut(baitQuote, CNY_WALLET, { maxQty: 3, minGapPercent: 5 });
+  assert.ok(detected);
+  assert.equal(detected.source, 'orderbook');
+  assert.equal(detected.undercutQty, 2);
+  assert.equal(detected.anchorPriceCents, 1000);
+  assert.equal(detected.dropPercent, 10);
+
+  // Tooltip renders top tiers with markers
+  const tooltip = formatSellDepthTooltip(baitQuote, CNY_WALLET, detected);
+  assert.ok(tooltip.includes('← 疑似压价'));
+  assert.ok(tooltip.includes('← 主力参考档'));
+
+  // With antiUndercutSkip = true, lowest_sell_minus_1 prices off ¥10.00 -> <= ¥9.99 (instead of ¥8.99!)
+  const protectedPrice = resolveStrategyPrice('lowest_sell_minus_1', baitQuote, null, 0.1, CNY_WALLET, {
+    mode: 'fixed_buyer',
+    fixedPriceCents: 100,
+    offsetCents: 0,
+    percent: 100,
+    antiUndercutSkip: true,
+    antiUndercutMaxQty: 3,
+    antiUndercutMinGapPercent: 5,
+  });
+  assert.ok(protectedPrice);
+  assert.ok(protectedPrice.buyerPaysCents >= 997 && protectedPrice.buyerPaysCents <= 999);
+
+  // With antiUndercutSkip = false, prices off ¥9.00 -> <= ¥8.99
+  const rawPrice = resolveStrategyPrice('lowest_sell_minus_1', baitQuote, null, 0.1, CNY_WALLET, {
+    mode: 'fixed_buyer',
+    fixedPriceCents: 100,
+    offsetCents: 0,
+    percent: 100,
+    antiUndercutSkip: false,
+  });
+  assert.ok(rawPrice);
+  assert.ok(rawPrice.buyerPaysCents >= 897 && rawPrice.buyerPaysCents <= 899);
+
+  // 2. Real market crash (15 items at ¥9.00 > maxQty 3) -> NOT flagged as bait
+  const crashQuote = {
+    ...baitQuote,
+    sellOrderLevels: parseSellOrderGraph([
+      [9.0, 15],
+      [10.0, 35],
+    ]),
+  };
+  assert.equal(detectPriceUndercut(crashQuote, CNY_WALLET, { maxQty: 3, minGapPercent: 5 }), null);
+
+  // 3. Tight normal spread (¥9.95 x 2 vs ¥10.00 x 15, only 0.5% diff) -> NOT flagged
+  const tightQuote = {
+    ...baitQuote,
+    lowestSellCents: 995,
+    sellOrderLevels: parseSellOrderGraph([
+      [9.95, 2],
+      [10.0, 17],
+    ]),
+  };
+  assert.equal(detectPriceUndercut(tightQuote, CNY_WALLET, { maxQty: 3, minGapPercent: 5 }), null);
+
+  // 4. Penny item (¥0.03 x 2 vs ¥0.04 x 20, only 1 cent diff) -> ignored by minAbsDiff guard
+  const pennyQuote = {
+    ...baitQuote,
+    lowestSellCents: 3,
+    sellOrderLevels: parseSellOrderGraph([
+      [0.03, 2],
+      [0.04, 22],
+    ]),
+  };
+  assert.equal(detectPriceUndercut(pennyQuote, CNY_WALLET, { maxQty: 3, minGapPercent: 5 }), null);
+
+  // 5. Non-commodity item without sellOrderLevels -> falls back to median comparison
+  const skinQuote = {
+    lowestSellCents: 880,
+    highestBuyCents: 820,
+    medianCents: 1000,
+    sellOrderLevels: [],
+    source: 'hybrid' as const,
+    fetchedAt: Date.now(),
+  };
+  const medianWarn = detectPriceUndercut(skinQuote, CNY_WALLET, { maxQty: 3, minGapPercent: 5 });
+  assert.ok(medianWarn);
+  assert.equal(medianWarn.source, 'median');
+  assert.equal(medianWarn.dropPercent, 12);
 });

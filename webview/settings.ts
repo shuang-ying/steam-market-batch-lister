@@ -83,6 +83,22 @@ function sanitizeSettings(raw: unknown): PluginSettings {
       obj.manualFxRateToCny <= 1000
         ? obj.manualFxRateToCny
         : DEFAULT_SETTINGS.manualFxRateToCny,
+    antiUndercutSkip:
+      typeof obj.antiUndercutSkip === 'boolean'
+        ? obj.antiUndercutSkip
+        : DEFAULT_SETTINGS.antiUndercutSkip,
+    antiUndercutMaxQty: clampInt(
+      obj.antiUndercutMaxQty,
+      1,
+      20,
+      DEFAULT_SETTINGS.antiUndercutMaxQty,
+    ),
+    antiUndercutMinGapPercent: clampInt(
+      obj.antiUndercutMinGapPercent,
+      1,
+      50,
+      DEFAULT_SETTINGS.antiUndercutMinGapPercent,
+    ),
     skipModified: typeof obj.skipModified === 'boolean' ? obj.skipModified : DEFAULT_SETTINGS.skipModified,
     highValueThresholdCents: clampInt(
       obj.highValueThresholdCents,

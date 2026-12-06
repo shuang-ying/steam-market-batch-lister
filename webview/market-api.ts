@@ -1,5 +1,5 @@
-import { parseSteamPriceToCents } from './pricing';
-import type { MarketPriceQuote, WalletFeeConfig } from './types';
+import { parseSellOrderGraph, parseSteamPriceToCents } from './pricing';
+import type { MarketPriceQuote, SellOrderLevel, WalletFeeConfig } from './types';
 
 const NAMEID_STORAGE_KEY = 'smbl_item_nameid_cache_v1';
 const MAX_NAMEID_CACHE_ENTRIES = 5000;
@@ -236,7 +236,11 @@ async function fetchOrderHistogram(
     signal?: AbortSignal;
     onRateLimit?: (waitMs: number, attempt: number) => void;
   },
-): Promise<{ lowestSellCents: number | null; highestBuyCents: number | null }> {
+): Promise<{
+  lowestSellCents: number | null;
+  highestBuyCents: number | null;
+  sellOrderLevels: SellOrderLevel[];
+}> {
   const params = new URLSearchParams({
     country: wallet.country,
     language: 'schinese',
@@ -256,10 +260,11 @@ async function fetchOrderHistogram(
     success?: number | boolean;
     lowest_sell_order?: string | number | null;
     highest_buy_order?: string | number | null;
+    sell_order_graph?: unknown;
   };
 
   if (!data || (data.success !== 1 && data.success !== true)) {
-    return { lowestSellCents: null, highestBuyCents: null };
+    return { lowestSellCents: null, highestBuyCents: null, sellOrderLevels: [] };
   }
 
   const parseOrderInt = (v: string | number | null | undefined): number | null => {
@@ -271,6 +276,7 @@ async function fetchOrderHistogram(
   return {
     lowestSellCents: parseOrderInt(data.lowest_sell_order),
     highestBuyCents: parseOrderInt(data.highest_buy_order),
+    sellOrderLevels: parseSellOrderGraph(data.sell_order_graph, 8),
   };
 }
 
@@ -336,6 +342,7 @@ export async function fetchMarketQuote(
         lowestSellCents,
         highestBuyCents: hist.highestBuyCents,
         medianCents,
+        sellOrderLevels: hist.sellOrderLevels,
         volume,
         source,
         fetchedAt: Date.now(),

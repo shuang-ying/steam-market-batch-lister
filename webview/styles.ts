@@ -467,6 +467,22 @@ export const PLUGIN_STYLES = `
   margin-top: 2px;
   white-space: nowrap;
 }
+.smbl-anchor-sub {
+  font-size: 11px;
+  color: #fbbf24;
+  margin-top: 2px;
+  white-space: nowrap;
+}
+.smbl-anchor-sub.smbl-anchor-active {
+  color: #86efac;
+}
+.smbl-price-struck {
+  text-decoration: line-through;
+  opacity: 0.65;
+}
+.smbl-depth-cell {
+  cursor: help;
+}
 .smbl-ratio-good {
   color: #86efac;
   font-weight: 700;
