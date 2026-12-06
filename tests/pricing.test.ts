@@ -23,6 +23,11 @@ import {
   type SteamInventoryObject,
 } from '../webview/inventory.ts';
 import {
+  decodeSteamListingCurrencyId,
+  parseMyListingsResponse,
+  parseSsrMyListingsResponse,
+} from '../webview/market-api.ts';
+import {
   buildSteamMultisellUrl,
   checkAbnormalLowPrice,
   computeBatchRestMs,
@@ -665,4 +670,200 @@ test('Anti-undercut detection: orderbook bait, multi-tier bait, real crash, penn
   assert.ok(medianWarn);
   assert.equal(medianWarn.source, 'median');
   assert.equal(medianWarn.dropPercent, 12);
+});
+
+test('parseMyListingsResponse extracts active, to_confirm, and on_hold listings with exact buyer/seller totals', () => {
+  const parsed = parseMyListingsResponse({
+    success: true,
+    total_count: 2,
+    listings: [
+      {
+        listingid: '4123456789',
+        time_created: 1733500000,
+        price: 1000,
+        fee: 150,
+        asset: {
+          appid: 730,
+          contextid: '2',
+          id: '99001',
+          market_hash_name: 'Revolution Case',
+          market_name: '变革武器箱',
+          icon_url: 'abc123',
+        },
+      },
+    ],
+    listings_to_confirm: [
+      {
+        listingid: '4123456790',
+        time_created: 1733500100,
+        price: 200,
+        steam_fee: 10,
+        publisher_fee: 20,
+        asset: {
+          appid: 753,
+          contextid: '6',
+          id: '99002',
+          market_hash_name: '730-Anarchist',
+          market_name: 'Anarchist',
+        },
+      },
+    ],
+    listings_on_hold: [],
+  });
+
+  assert.equal(parsed.totalCount, 2);
+  assert.equal(parsed.active.length, 1);
+  assert.equal(parsed.active[0].listingid, '4123456789');
+  assert.equal(parsed.active[0].appName, 'CS2');
+  assert.equal(parsed.active[0].sellerReceivesCents, 1000);
+  assert.equal(parsed.active[0].buyerPaysCents, 1150);
+  assert.equal(parsed.active[0].status, 'active');
+
+  assert.equal(parsed.toConfirm.length, 1);
+  assert.equal(parsed.toConfirm[0].appName, 'Steam 通用');
+  assert.equal(parsed.toConfirm[0].feeCents, 30);
+  assert.equal(parsed.toConfirm[0].buyerPaysCents, 230);
+  assert.equal(parsed.toConfirm[0].status, 'to_confirm');
+
+  // Also test Steam's standard results_html + assets + hovers response format
+  const htmlParsed = parseMyListingsResponse({
+    success: true,
+    total_count: 1,
+    assets: {
+      '730': {
+        '2': {
+          '555001': {
+            appid: 730,
+            contextid: '2',
+            id: '555001',
+            market_hash_name: 'Kilowatt Case',
+            market_name: '千瓦武器箱',
+            icon_url: 'icon_kw',
+          },
+        },
+      },
+    },
+    hovers: `CreateItemHoverFromContainer( g_rgAssets, 'mylisting_5111222333_name', 730, '2', '555001', 0 );`,
+    results_html: `
+      <div class="market_listing_row market_recent_listing_row" id="mylisting_5111222333">
+        <div class="market_listing_price_listings_block">
+          <div class="market_listing_right_cell market_listing_my_price">
+            <span class="market_table_value">
+              <span title="这是买家支付的价格。">₹ 80.56</span>
+              <br/>
+              <span style="color: #AFAFAF">(<span title="这是您将收到的金额。">₹ 70.06</span>)</span>
+            </span>
+          </div>
+        </div>
+        <div class="market_listing_item_name_block">
+          <span id="mylisting_5111222333_name" class="market_listing_item_name">
+            <a class="market_listing_item_name_link" href="#">千瓦武器箱</a>
+          </span>
+        </div>
+        <a href="javascript:RemoveMarketListing('mylisting', '5111222333', 730, '2', '555001')">移除</a>
+      </div>
+    `,
+  });
+
+  assert.equal(htmlParsed.active.length, 1);
+  assert.equal(htmlParsed.active[0].listingid, '5111222333');
+  assert.equal(htmlParsed.active[0].appid, 730);
+  assert.equal(htmlParsed.active[0].appName, 'CS2');
+  assert.equal(htmlParsed.active[0].marketHashName, 'Kilowatt Case');
+  assert.equal(htmlParsed.active[0].displayName, '千瓦武器箱');
+  assert.equal(htmlParsed.active[0].buyerPaysCents, 8056);
+  assert.equal(htmlParsed.active[0].sellerReceivesCents, 7006);
+  assert.equal(htmlParsed.active[0].feeCents, 1050);
+});
+
+test('parseSsrMyListingsResponse parses Steam 2026 SSR QueryMyListings payload with market_low and currencyid', () => {
+  assert.equal(decodeSteamListingCurrencyId(2023), 23);
+  assert.equal(decodeSteamListingCurrencyId('2024'), 24);
+  assert.equal(decodeSteamListingCurrencyId(1), 1);
+
+  const ssrParsed = parseSsrMyListingsResponse(
+    {
+      eResult: 1,
+      bMore: true,
+      cTotalListings: 44,
+      rgListings: [
+        {
+          listing: {
+            listingid: '698765432101',
+            time_created: 1796550000,
+            currencyid: '2024',
+            price: '7000',
+            steam_fee: '350',
+            publisher_fee: '700',
+            status: 1,
+          },
+          description: {
+            appid: 730,
+            market_hash_name: 'Kilowatt Case',
+            market_name: '千瓦武器箱',
+            type: '普通级 容器',
+            icon_url: 'icon_ssr_kw',
+            name_color: 'D2D2D2',
+          },
+          asset: {
+            appid: 730,
+            contextid: '2',
+            id: '888001',
+            amount: '1',
+          },
+          market_low: 7900,
+          recent_price: 8000,
+          recent_price_currency: 24,
+        },
+        {
+          listing: {
+            listingid: '698765432102',
+            time_created: 1796550100,
+            currencyid: 2023,
+            original_price_per_unit: '100',
+            steam_fee_per_unit: '5',
+            publisher_fee_per_unit: '10',
+            status: 17,
+            asset: {
+              appid: 753,
+              contextid: '6',
+              id: '888002',
+              amount: '1',
+            },
+          },
+          description: {
+            appid: 753,
+            market_hash_name: '730-Anarchist',
+            market_name: 'Anarchist',
+          },
+          market_low: null,
+        },
+      ],
+    },
+    'active',
+  );
+
+  assert.equal(ssrParsed.eResult, 1);
+  assert.equal(ssrParsed.hasMore, true);
+  assert.equal(ssrParsed.totalListings, 44);
+  assert.equal(ssrParsed.items.length, 2);
+
+  const first = ssrParsed.items[0];
+  assert.equal(first.listingid, '698765432101');
+  assert.equal(first.status, 'active');
+  assert.equal(first.appid, 730);
+  assert.equal(first.appName, 'CS2');
+  assert.equal(first.currencyId, 24);
+  assert.equal(first.sellerReceivesCents, 7000);
+  assert.equal(first.feeCents, 1050);
+  assert.equal(first.buyerPaysCents, 8050);
+  assert.equal(first.currentLowestCents, 7900);
+
+  const second = ssrParsed.items[1];
+  assert.equal(second.listingid, '698765432102');
+  assert.equal(second.status, 'to_confirm');
+  assert.equal(second.currencyId, 23);
+  assert.equal(second.sellerReceivesCents, 100);
+  assert.equal(second.buyerPaysCents, 115);
+  assert.equal(second.currentLowestCents, null);
 });

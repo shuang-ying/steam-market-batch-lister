@@ -1,11 +1,19 @@
+import { BatchDelistUI } from './delist-ui';
 import { getActiveAppIdFromPage, resolveSteamPageContext } from './inventory';
 import { BatchListerUI } from './ui';
 
 const INVENTORY_URL_PATTERN =
   /^https?:\/\/steamcommunity\.com\/(id\/[^/]+|profiles\/\d+)\/inventory\/?(?:[?#].*)?$/i;
 
+const MARKET_HOME_URL_PATTERN =
+  /^https?:\/\/steamcommunity\.com\/market(?:\/(?:activelistings|mylistings|buyorders|history))?\/?(?:[?#].*)?$/i;
+
 function isInventoryPage(): boolean {
   return INVENTORY_URL_PATTERN.test(window.location.href);
+}
+
+function isMarketHomePage(): boolean {
+  return MARKET_HOME_URL_PATTERN.test(window.location.href);
 }
 
 function waitForDomReady(): Promise<void> {
@@ -31,23 +39,52 @@ async function waitForSteamInventoryReady(timeoutMs = 15000): Promise<boolean> {
   return Boolean(document.body);
 }
 
-let mountedInstance: BatchListerUI | null = null;
+async function waitForSteamMarketReady(timeoutMs = 12000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (
+      document.body &&
+      (document.getElementById('myListings') ||
+        document.getElementById('tabContentsMyListings') ||
+        document.querySelector('.market_tab_well_tabs') ||
+        document.querySelector('[id^="mylisting_"]') ||
+        document.querySelector('a[href*="/market/activelistings"]') ||
+        window.location.pathname.toLowerCase().includes('/market/activelistings'))
+    ) {
+      return true;
+    }
+    await new Promise((r) => window.setTimeout(r, 200));
+  }
+  return Boolean(document.body);
+}
+
+let mountedLister: BatchListerUI | null = null;
+let mountedDelister: BatchDelistUI | null = null;
 
 export default async function main(): Promise<void> {
-  if (!isInventoryPage()) {
+  if (isInventoryPage()) {
+    await waitForDomReady();
+    await waitForSteamInventoryReady();
+
+    const ctx = resolveSteamPageContext();
+    if (ctx.viewingOwnProfile === false) {
+      return;
+    }
+
+    if (!mountedLister) {
+      mountedLister = new BatchListerUI();
+    }
+    await mountedLister.mount();
     return;
   }
 
-  await waitForDomReady();
-  await waitForSteamInventoryReady();
+  if (isMarketHomePage()) {
+    await waitForDomReady();
+    await waitForSteamMarketReady();
 
-  const ctx = resolveSteamPageContext();
-  if (ctx.viewingOwnProfile === false) {
-    return;
+    if (!mountedDelister) {
+      mountedDelister = new BatchDelistUI();
+    }
+    await mountedDelister.mount();
   }
-
-  if (!mountedInstance) {
-    mountedInstance = new BatchListerUI();
-  }
-  await mountedInstance.mount();
 }

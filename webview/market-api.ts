@@ -1,5 +1,13 @@
+import { buildSteamIconUrl } from './inventory';
 import { parseSellOrderGraph, parseSteamPriceToCents } from './pricing';
-import type { MarketPriceQuote, SellOrderLevel, WalletFeeConfig } from './types';
+import {
+  FEATURED_GAMES,
+  type MarketListingItem,
+  type MarketListingStatus,
+  type MarketPriceQuote,
+  type SellOrderLevel,
+  type WalletFeeConfig,
+} from './types';
 
 const NAMEID_STORAGE_KEY = 'smbl_item_nameid_cache_v1';
 const MAX_NAMEID_CACHE_ENTRIES = 5000;
@@ -471,4 +479,1058 @@ export async function listItemOnMarket(params: SellItemParams): Promise<SellItem
     rateLimited: msgLooksRateLimited,
     message: errMsg,
   };
+}
+
+// ============= My Market Listings & Batch Delist APIs =============
+
+const STEAM_SSR_ACTION_HEADER = 'x-valve-request-type';
+const MARKET_SSR_ACTIONS_ROUTE = 'https://steamcommunity.com/market/actions';
+
+export class SteamSsrHttpError extends Error {
+  public readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'SteamSsrHttpError';
+    this.status = status;
+  }
+}
+
+interface SteamSsrActionEnvelope<T> {
+  data?: T;
+  success?: number;
+  message?: string;
+}
+
+/**
+ * Calls Steam's 2026 React SSR QueryAction protocol:
+ * `GET <route>?q=<actionName>&qp=<JSON(args)>` with header `x-valve-request-type: queryAction`.
+ */
+export async function callMarketSsrQueryAction<T>(
+  actionName: string,
+  args: unknown[] = [],
+  options?: {
+    route?: string;
+    signal?: AbortSignal;
+    maxRetries?: number;
+    onRateLimit?: (waitMs: number, attempt: number) => void;
+  },
+): Promise<T> {
+  const url = new URL(options?.route || MARKET_SSR_ACTIONS_ROUTE);
+  url.searchParams.set('q', actionName);
+  url.searchParams.set('qp', JSON.stringify(args));
+
+  const res = await fetchWithRateLimitRetry(
+    url.toString(),
+    {
+      method: 'GET',
+      headers: {
+        [STEAM_SSR_ACTION_HEADER]: 'queryAction',
+      },
+      redirect: 'manual',
+    },
+    {
+      signal: options?.signal,
+      maxRetries: options?.maxRetries ?? 3,
+      onRateLimit: options?.onRateLimit,
+    },
+  );
+
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    throw new SteamSsrHttpError('Steam 登录态已失效或未登录，请刷新市场页面后重试', 401);
+  }
+  if (res.status === 429) {
+    throw new SteamRateLimitError(`Steam 接口 ${actionName} 触发 429 限流，请稍后再试`, 429);
+  }
+
+  let envelope: SteamSsrActionEnvelope<T> | null = null;
+  try {
+    envelope = (await res.json()) as SteamSsrActionEnvelope<T>;
+  } catch {
+    envelope = null;
+  }
+
+  if (!res.ok) {
+    const msg = envelope?.message || `Steam 接口 ${actionName} 请求失败 (HTTP ${res.status})`;
+    throw new SteamSsrHttpError(msg, res.status);
+  }
+
+  if (!envelope || !('data' in envelope)) {
+    throw new Error(`Steam 接口 ${actionName} 返回格式异常`);
+  }
+
+  return envelope.data as T;
+}
+
+/**
+ * Calls Steam's 2026 React SSR MutationAction protocol:
+ * `POST <route>` with JSON `{ m: actionName, mp: args }` and header `x-valve-request-type: mutationAction`.
+ */
+export async function callMarketSsrMutationAction<T>(
+  actionName: string,
+  args: unknown[] = [],
+  options?: {
+    route?: string;
+    signal?: AbortSignal;
+    maxRetries?: number;
+    onRateLimit?: (waitMs: number, attempt: number) => void;
+  },
+): Promise<T> {
+  const res = await fetchWithRateLimitRetry(
+    options?.route || MARKET_SSR_ACTIONS_ROUTE,
+    {
+      method: 'POST',
+      headers: {
+        [STEAM_SSR_ACTION_HEADER]: 'mutationAction',
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      body: JSON.stringify({ m: actionName, mp: args }),
+      redirect: 'manual',
+    },
+    {
+      signal: options?.signal,
+      maxRetries: options?.maxRetries ?? 2,
+      onRateLimit: options?.onRateLimit,
+    },
+  );
+
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    throw new SteamSsrHttpError('Steam 登录态已失效或未登录，请刷新市场页面后重试', 401);
+  }
+  if (res.status === 429) {
+    throw new SteamRateLimitError(`Steam 接口 ${actionName} 触发 429 限流，请稍后再试`, 429);
+  }
+
+  let envelope: SteamSsrActionEnvelope<T> | null = null;
+  try {
+    envelope = (await res.json()) as SteamSsrActionEnvelope<T>;
+  } catch {
+    envelope = null;
+  }
+
+  if (!res.ok) {
+    const msg = envelope?.message || `Steam 接口 ${actionName} 请求失败 (HTTP ${res.status})`;
+    throw new SteamSsrHttpError(msg, res.status);
+  }
+
+  if (!envelope || !('data' in envelope)) {
+    throw new Error(`Steam 接口 ${actionName} 返回格式异常`);
+  }
+
+  return envelope.data as T;
+}
+
+export interface SteamSsrBillingInfoResponse {
+  success?: boolean;
+  eResult?: number;
+  confirmation_type?: number;
+  wallet_info?: {
+    wallet_currency?: number;
+    wallet_country?: string;
+    wallet_fee_percent?: string | number;
+    wallet_publisher_fee_percent_default?: string | number;
+    wallet_fee_minimum?: string | number;
+    wallet_fee_base?: string | number;
+    currency?: number;
+    country?: string;
+  };
+}
+
+/**
+ * Queries Steam's 2026 SSR `QueryUserBillingInfo` action to detect wallet currency on new SSR market pages
+ * where legacy `g_rgWalletInfo` global script variable is no longer rendered.
+ */
+export async function fetchMarketUserBillingInfo(options?: {
+  signal?: AbortSignal;
+}): Promise<SteamSsrBillingInfoResponse | null> {
+  try {
+    const data = await callMarketSsrQueryAction<SteamSsrBillingInfoResponse>(
+      'QueryUserBillingInfo',
+      [],
+      { signal: options?.signal, maxRetries: 1 },
+    );
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface RawSteamSsrListingCore {
+  listingid?: string;
+  time_created?: number | string;
+  currencyid?: number | string;
+  price?: number | string;
+  steam_fee?: number | string;
+  publisher_fee?: number | string;
+  original_price_per_unit?: number | string;
+  steam_fee_per_unit?: number | string;
+  publisher_fee_per_unit?: number | string;
+  status?: number;
+  has_pending_price_change?: boolean;
+  asset?: RawSteamListingAsset;
+}
+
+export interface RawSteamSsrActiveListing {
+  listing?: RawSteamSsrListingCore;
+  description?: RawSteamListingAsset & {
+    market_bucket_group_name?: string;
+  };
+  asset?: RawSteamListingAsset;
+  market_low?: number | null;
+  recent_price?: number | null;
+  recent_price_currency?: number | null;
+}
+
+export interface RawSteamSsrQueryMyListingsResponse {
+  eResult?: number;
+  rgListings?: RawSteamSsrActiveListing[];
+  bMore?: boolean;
+  cTotalListings?: number;
+}
+
+export function decodeSteamListingCurrencyId(raw: number | string | undefined): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const n = parseInt(String(raw), 10);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return n >= 2000 ? n - 2000 : n;
+}
+
+function parseSafeInt(v: number | string | undefined | null): number {
+  if (v === undefined || v === null || v === '') return 0;
+  const n = parseInt(String(v), 10);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Pure parser for Steam 2026 SSR `/market/actions?q=QueryMyListings` response.
+ */
+export function parseSsrMyListingsResponse(
+  data: RawSteamSsrQueryMyListingsResponse | null | undefined,
+  categoryStatus: MarketListingStatus,
+): {
+  eResult: number;
+  items: MarketListingItem[];
+  hasMore: boolean;
+  totalListings: number;
+} {
+  if (!data || typeof data !== 'object') {
+    return { eResult: 0, items: [], hasMore: false, totalListings: 0 };
+  }
+
+  const eResult = Number(data.eResult ?? 0);
+  const rawList = Array.isArray(data.rgListings) ? data.rgListings : [];
+  const items: MarketListingItem[] = [];
+
+  for (const entry of rawList) {
+    const core = entry?.listing;
+    const listingid = String(core?.listingid ?? '').trim();
+    if (!listingid || !core) continue;
+
+    const desc = entry.description || {};
+    const asset = entry.asset || core.asset || {};
+    const appid = Number(desc.appid ?? asset.appid ?? 0);
+    const contextid = String(asset.contextid ?? desc.contextid ?? '');
+    const assetid = String(asset.id ?? asset.assetid ?? '');
+    const amount = Math.max(1, parseSafeInt(asset.amount) || 1);
+
+    const marketHashName =
+      desc.market_hash_name ||
+      desc.market_name ||
+      desc.name ||
+      asset.market_hash_name ||
+      asset.market_name ||
+      asset.name ||
+      `Listing #${listingid}`;
+    const displayName =
+      desc.market_name ||
+      desc.name ||
+      desc.market_bucket_group_name ||
+      asset.market_name ||
+      asset.name ||
+      marketHashName;
+    const featured = FEATURED_GAMES.find((g) => g.appid === appid);
+    const appName = featured?.shortName || (appid ? `App ${appid}` : '未知游戏');
+
+    // Steam CTQlMLAb.js W(): buyerPays = parseInt(price) + parseInt(steam_fee) + parseInt(publisher_fee)
+    const hasTotalPrice = core.price !== undefined && core.price !== null && String(core.price) !== '';
+    const sellerReceivesCents = Math.max(
+      0,
+      hasTotalPrice ? parseSafeInt(core.price) : parseSafeInt(core.original_price_per_unit),
+    );
+    const steamFee = hasTotalPrice
+      ? parseSafeInt(core.steam_fee)
+      : parseSafeInt(core.steam_fee_per_unit);
+    const pubFee = hasTotalPrice
+      ? parseSafeInt(core.publisher_fee)
+      : parseSafeInt(core.publisher_fee_per_unit);
+    const feeCents = Math.max(0, steamFee + pubFee);
+    const buyerPaysCents = sellerReceivesCents + feeCents;
+
+    const currencyId = decodeSteamListingCurrencyId(core.currencyid);
+    // Steam CTQlMLAb.js: status === 17 means pending confirmation
+    const effectiveStatus: MarketListingStatus =
+      categoryStatus === 'active' && core.status === 17 ? 'to_confirm' : categoryStatus;
+
+    let currentLowestCents: number | null = null;
+    if (
+      entry.market_low !== undefined &&
+      entry.market_low !== null &&
+      Number.isFinite(Number(entry.market_low)) &&
+      Number(entry.market_low) > 0 &&
+      (!entry.recent_price_currency ||
+        !currencyId ||
+        Number(entry.recent_price_currency) === currencyId)
+    ) {
+      currentLowestCents = Math.round(Number(entry.market_low));
+    }
+
+    items.push({
+      listingid,
+      status: effectiveStatus,
+      appid,
+      appName,
+      contextid,
+      assetid,
+      amount,
+      marketHashName,
+      displayName,
+      typeText: desc.type || asset.type || '',
+      iconUrl: buildSteamIconUrl(
+        desc.icon_url || desc.icon_url_large || asset.icon_url || asset.icon_url_large,
+      ),
+      nameColor: desc.name_color
+        ? `#${desc.name_color.replace(/^#/, '')}`
+        : asset.name_color
+          ? `#${asset.name_color.replace(/^#/, '')}`
+          : '#d2d2d2',
+      sellerReceivesCents,
+      feeCents,
+      buyerPaysCents,
+      currencyId,
+      timeCreated: Math.max(0, parseSafeInt(core.time_created)),
+      selected: false,
+      currentLowestCents,
+    });
+  }
+
+  return {
+    eResult,
+    items,
+    hasMore: Boolean(data.bMore),
+    totalListings: Math.max(items.length, Math.floor(Number(data.cTotalListings ?? 0))),
+  };
+}
+
+export interface RawSteamListingAsset {
+  appid?: number;
+  contextid?: string | number;
+  id?: string;
+  assetid?: string;
+  amount?: string | number;
+  market_hash_name?: string;
+  market_name?: string;
+  name?: string;
+  type?: string;
+  icon_url?: string;
+  icon_url_large?: string;
+  name_color?: string;
+}
+
+export interface RawSteamMyListingEntry {
+  listingid?: string;
+  time_created?: number;
+  price?: number;
+  fee?: number;
+  steam_fee?: number;
+  publisher_fee?: number;
+  asset?: RawSteamListingAsset;
+}
+
+export interface RawSteamMyListingsResponse {
+  success?: boolean | number;
+  pagesize?: number;
+  total_count?: number;
+  start?: number;
+  num_active_listings?: number;
+  listings?: RawSteamMyListingEntry[] | Record<string, RawSteamMyListingEntry>;
+  listings_to_confirm?: RawSteamMyListingEntry[] | Record<string, RawSteamMyListingEntry>;
+  listings_on_hold?: RawSteamMyListingEntry[] | Record<string, RawSteamMyListingEntry>;
+  assets?: Record<string, Record<string, Record<string, RawSteamListingAsset>>>;
+  results_html?: string;
+  hovers?: string;
+}
+
+function normalizeListingEntry(
+  raw: RawSteamMyListingEntry,
+  status: MarketListingStatus,
+): MarketListingItem | null {
+  const listingid = String(raw?.listingid ?? '').trim();
+  if (!listingid) return null;
+
+  const asset = raw.asset || {};
+  const appid = Number(asset.appid ?? 0);
+  const contextid = String(asset.contextid ?? '');
+  const assetid = String(asset.id ?? asset.assetid ?? '');
+  const marketHashName = asset.market_hash_name || asset.market_name || asset.name || `Listing #${listingid}`;
+  const displayName = asset.market_name || asset.name || marketHashName;
+  const featured = FEATURED_GAMES.find((g) => g.appid === appid);
+  const appName = featured?.shortName || (appid ? `App ${appid}` : '未知游戏');
+
+  const sellerReceivesCents = Math.max(0, Math.round(Number(raw.price) || 0));
+  const feeCents = Math.max(
+    0,
+    Math.round(
+      raw.fee !== undefined
+        ? Number(raw.fee) || 0
+        : (Number(raw.steam_fee) || 0) + (Number(raw.publisher_fee) || 0),
+    ),
+  );
+  const buyerPaysCents = sellerReceivesCents + feeCents;
+
+  return {
+    listingid,
+    status,
+    appid,
+    appName,
+    contextid,
+    assetid,
+    amount: Math.max(1, parseInt(String(asset.amount ?? '1'), 10) || 1),
+    marketHashName,
+    displayName,
+    typeText: asset.type || '',
+    iconUrl: buildSteamIconUrl(asset.icon_url || asset.icon_url_large),
+    nameColor: asset.name_color ? `#${asset.name_color.replace(/^#/, '')}` : '#d2d2d2',
+    sellerReceivesCents,
+    feeCents,
+    buyerPaysCents,
+    timeCreated: Math.max(0, Math.floor(Number(raw.time_created) || 0)),
+    selected: false,
+    currentLowestCents: null,
+  };
+}
+
+function toEntryArray(
+  val: RawSteamMyListingEntry[] | Record<string, RawSteamMyListingEntry> | undefined,
+): RawSteamMyListingEntry[] {
+  if (!val) return [];
+  if (Array.isArray(val)) return val;
+  if (typeof val === 'object') {
+    return Object.entries(val).map(([key, item]) => ({
+      ...item,
+      listingid: item?.listingid ?? key,
+    }));
+  }
+  return [];
+}
+
+function stripHtmlTags(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Parses `CreateItemHoverFromContainer( g_rgAssets, 'mylisting_<id>_name', <appid>, '<ctx>', '<assetid>', ... )`
+ * from Steam's `hovers` script string to map each listingid -> { appid, contextid, assetid }.
+ */
+export function parseHoversAssetMap(
+  hovers: string | undefined,
+): Map<string, { appid: number; contextid: string; assetid: string }> {
+  const map = new Map<string, { appid: number; contextid: string; assetid: string }>();
+  if (!hovers || typeof hovers !== 'string') return map;
+
+  const re =
+    /CreateItemHoverFromContainer\(\s*g_rgAssets\s*,\s*['"](?:my)?listing_(\d+)_[^'"]*['"]\s*,\s*(\d+)\s*,\s*['"](\d+)['"]\s*,\s*['"](\d+)['"]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(hovers)) !== null) {
+    map.set(m[1], {
+      appid: Number(m[2]),
+      contextid: m[3],
+      assetid: m[4],
+    });
+  }
+  return map;
+}
+
+/**
+ * Pure parser for Steam `/market/mylistings/render/` and `/market/mylistings/` `results_html` + `assets` + `hovers`.
+ * Works identically in Chromium DOM and pure Node.js unit tests (no DOMParser required).
+ */
+export function parseListingsFromResultsHtml(
+  resultsHtml: string | undefined,
+  assetsMap: Record<string, Record<string, Record<string, RawSteamListingAsset>>> | undefined,
+  hovers: string | undefined,
+): {
+  active: MarketListingItem[];
+  toConfirm: MarketListingItem[];
+  onHold: MarketListingItem[];
+} {
+  const active: MarketListingItem[] = [];
+  const toConfirm: MarketListingItem[] = [];
+  const onHold: MarketListingItem[] = [];
+
+  if (!resultsHtml || typeof resultsHtml !== 'string') {
+    return { active, toConfirm, onHold };
+  }
+
+  const hoverMap = parseHoversAssetMap(hovers);
+
+  // Split around each listing row `id="mylisting_<id>"` or `id="listing_<id>"`
+  const rowMarkerRe = /<div\b[^>]*\bid=["'](my)?listing_(\d+)["'][^>]*>/gi;
+  const markers: Array<{ index: number; listingid: string; tag: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = rowMarkerRe.exec(resultsHtml)) !== null) {
+    markers.push({ index: m.index, listingid: m[2], tag: m[0] });
+  }
+
+  const seenIds = new Set<string>();
+
+  for (let i = 0; i < markers.length; i += 1) {
+    const start = markers[i].index;
+    const end = i + 1 < markers.length ? markers[i + 1].index : resultsHtml.length;
+    const chunk = resultsHtml.slice(start, end);
+    const listingid = markers[i].listingid;
+    if (seenIds.has(listingid)) continue;
+    seenIds.add(listingid);
+
+    // Determine status from action button or surrounding header
+    let status: MarketListingStatus = 'active';
+    const beforeChunk = resultsHtml.slice(Math.max(0, start - 500), start);
+    if (
+      /CancelMarketListingConfirmation|awaiting confirmation|等待确认|待确认/i.test(chunk) ||
+      /tabContentsMyListingsToConfirm|awaiting confirmation|等待确认/i.test(beforeChunk)
+    ) {
+      status = 'to_confirm';
+    } else if (/on_hold|暂挂|held for/i.test(chunk) || /on hold|暂挂/i.test(beforeChunk)) {
+      status = 'on_hold';
+    }
+
+    // Extract appid/contextid/assetid from RemoveMarketListing(...) or hovers map
+    let appid = 0;
+    let contextid = '';
+    let assetid = '';
+    const removeMatch = chunk.match(
+      /RemoveMarketListing\(\s*['"][^'"]*['"]\s*,\s*['"]\d+['"]\s*,\s*(\d+)\s*,\s*['"](\d+)['"]\s*,\s*['"](\d+)['"]/,
+    );
+    if (removeMatch) {
+      appid = Number(removeMatch[1]);
+      contextid = removeMatch[2];
+      assetid = removeMatch[3];
+    } else {
+      const hoverInfo = hoverMap.get(listingid);
+      if (hoverInfo) {
+        appid = hoverInfo.appid;
+        contextid = hoverInfo.contextid;
+        assetid = hoverInfo.assetid;
+      }
+    }
+
+    const assetMeta: RawSteamListingAsset | undefined =
+      appid && contextid && assetid
+        ? assetsMap?.[String(appid)]?.[String(contextid)]?.[String(assetid)]
+        : undefined;
+
+    // Extract name from assetMeta or DOM link `.market_listing_item_name_link` / `.market_listing_item_name`
+    const nameMatch =
+      chunk.match(/class=["'][^"']*market_listing_item_name_link[^"']*["'][^>]*>([\s\S]*?)<\/a>/i) ||
+      chunk.match(/class=["'][^"']*market_listing_item_name[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
+    const domName = nameMatch ? stripHtmlTags(nameMatch[1]) : '';
+    const marketHashName =
+      assetMeta?.market_hash_name || assetMeta?.market_name || assetMeta?.name || domName || `Listing #${listingid}`;
+    const displayName = assetMeta?.market_name || assetMeta?.name || domName || marketHashName;
+
+    // Extract icon URL from assetMeta or `<img ... src="...">`
+    const imgMatch = chunk.match(/<img\b[^>]*class=["'][^"']*market_listing_item_img[^"']*["'][^>]*src=["']([^"']+)["']/i)
+      || chunk.match(/<img\b[^>]*src=["']([^"']+)["'][^>]*class=["'][^"']*market_listing_item_img[^"']*["']/i);
+    const iconUrl = buildSteamIconUrl(assetMeta?.icon_url || assetMeta?.icon_url_large || imgMatch?.[1]);
+
+    // Extract buyer-pays and seller-receives prices from `.market_listing_price` block
+    // Steam renders: <span title="...buyer pays...">₹ 80.56</span> <br/> <span>(<span title="...you will receive...">₹ 70.06</span>)</span>
+    let buyerPaysCents = 0;
+    let sellerReceivesCents = 0;
+
+    const priceBlockMatch = chunk.match(
+      /class=["'][^"']*market_listing_my_price[^"']*["'][^>]*>([\s\S]*?)<\/div>/i,
+    ) || chunk.match(
+      /class=["'][^"']*market_listing_price[^"']*["'][^>]*>([\s\S]*?)<\/span>/i,
+    );
+    const priceSource = priceBlockMatch ? priceBlockMatch[1] : chunk;
+
+    const titledSpans: string[] = [];
+    const spanRe = /<span\b[^>]*title=["'][^"']+["'][^>]*>([\s\S]*?)<\/span>/gi;
+    let sm: RegExpExecArray | null;
+    while ((sm = spanRe.exec(priceSource)) !== null) {
+      const txt = stripHtmlTags(sm[1]);
+      if (/\d/.test(txt)) titledSpans.push(txt);
+    }
+
+    if (titledSpans.length >= 2) {
+      buyerPaysCents = parseSteamPriceToCents(titledSpans[0]) ?? 0;
+      sellerReceivesCents = parseSteamPriceToCents(titledSpans[1]) ?? 0;
+    } else if (titledSpans.length === 1) {
+      buyerPaysCents = parseSteamPriceToCents(titledSpans[0]) ?? 0;
+      sellerReceivesCents = buyerPaysCents;
+    } else {
+      // Fallback: match first two price-like numbers inside parentheses `(₹ 70.06)` and before it
+      const plain = stripHtmlTags(priceSource);
+      const parenMatch = plain.match(/^(.*?)\(([^)]+)\)/);
+      if (parenMatch) {
+        buyerPaysCents = parseSteamPriceToCents(parenMatch[1]) ?? 0;
+        sellerReceivesCents = parseSteamPriceToCents(parenMatch[2]) ?? 0;
+      } else {
+        buyerPaysCents = parseSteamPriceToCents(plain) ?? 0;
+        sellerReceivesCents = buyerPaysCents;
+      }
+    }
+
+    const feeCents = Math.max(0, buyerPaysCents - sellerReceivesCents);
+    const featured = FEATURED_GAMES.find((g) => g.appid === appid);
+    const appName = featured?.shortName || (appid ? `App ${appid}` : '未知游戏');
+
+    const item: MarketListingItem = {
+      listingid,
+      status,
+      appid,
+      appName,
+      contextid,
+      assetid,
+      amount: Math.max(1, parseInt(String(assetMeta?.amount ?? '1'), 10) || 1),
+      marketHashName,
+      displayName,
+      typeText: assetMeta?.type || '',
+      iconUrl,
+      nameColor: assetMeta?.name_color ? `#${assetMeta.name_color.replace(/^#/, '')}` : '#d2d2d2',
+      sellerReceivesCents,
+      feeCents,
+      buyerPaysCents,
+      timeCreated: 0,
+      selected: false,
+      currentLowestCents: null,
+    };
+
+    if (status === 'to_confirm') {
+      toConfirm.push(item);
+    } else if (status === 'on_hold') {
+      onHold.push(item);
+    } else {
+      active.push(item);
+    }
+  }
+
+  return { active, toConfirm, onHold };
+}
+
+/**
+ * Pure parser for Steam `/market/mylistings/` (both JSON `listings` arrays/maps AND `results_html` + `assets` + `hovers`).
+ */
+export function parseMyListingsResponse(
+  data: RawSteamMyListingsResponse | null | undefined,
+): {
+  active: MarketListingItem[];
+  toConfirm: MarketListingItem[];
+  onHold: MarketListingItem[];
+  totalCount: number;
+} {
+  if (!data || typeof data !== 'object') {
+    return { active: [], toConfirm: [], onHold: [], totalCount: 0 };
+  }
+
+  const parseList = (
+    list: RawSteamMyListingEntry[] | Record<string, RawSteamMyListingEntry> | undefined,
+    status: MarketListingStatus,
+  ): MarketListingItem[] => {
+    const arr = toEntryArray(list);
+    const out: MarketListingItem[] = [];
+    for (const raw of arr) {
+      const item = normalizeListingEntry(raw, status);
+      if (item) out.push(item);
+    }
+    return out;
+  };
+
+  let active = parseList(data.listings, 'active');
+  let toConfirm = parseList(data.listings_to_confirm, 'to_confirm');
+  let onHold = parseList(data.listings_on_hold, 'on_hold');
+
+  // If JSON arrays were empty/absent, parse `results_html` + `assets` + `hovers`!
+  if (active.length === 0 && toConfirm.length === 0 && onHold.length === 0 && data.results_html) {
+    const htmlParsed = parseListingsFromResultsHtml(data.results_html, data.assets, data.hovers);
+    active = htmlParsed.active;
+    toConfirm = htmlParsed.toConfirm;
+    onHold = htmlParsed.onHold;
+  }
+
+  return {
+    active,
+    toConfirm,
+    onHold,
+    totalCount: Math.max(
+      active.length,
+      Math.floor(Number(data.total_count ?? data.num_active_listings ?? 0)),
+    ),
+  };
+}
+
+async function fetchSsrListingCategory(
+  category: 'active' | 'pendingconfirmation' | 'onhold',
+  status: MarketListingStatus,
+  options?: {
+    signal?: AbortSignal;
+    onProgress?: (loaded: number, total: number) => void;
+    onRateLimit?: (waitMs: number, attempt: number) => void;
+  },
+): Promise<{ items: MarketListingItem[]; total: number }> {
+  const items: MarketListingItem[] = [];
+  const seen = new Set<string>();
+  let start = 0;
+  let count = 50;
+  let total = 0;
+  let pageGuard = 0;
+
+  while (pageGuard < 80) {
+    pageGuard += 1;
+    const raw = await callMarketSsrQueryAction<RawSteamSsrQueryMyListingsResponse>(
+      'QueryMyListings',
+      [start, count, { bGetAllData: true, category }],
+      {
+        signal: options?.signal,
+        maxRetries: 3,
+        onRateLimit: options?.onRateLimit,
+      },
+    );
+
+    const parsed = parseSsrMyListingsResponse(raw, status);
+    if (parsed.eResult !== 1) {
+      throw new Error(`Steam QueryMyListings(${category}) 返回错误码 EResult=${parsed.eResult}`);
+    }
+
+    if (start === 0) {
+      total = parsed.totalListings;
+    }
+
+    for (const item of parsed.items) {
+      if (!seen.has(item.listingid)) {
+        seen.add(item.listingid);
+        items.push(item);
+      }
+    }
+
+    options?.onProgress?.(items.length, Math.max(total, items.length));
+
+    if (!parsed.hasMore || parsed.items.length === 0) {
+      break;
+    }
+
+    start += count;
+    count = 25;
+    await sleepWithAbort(280, options?.signal);
+  }
+
+  return { items, total };
+}
+
+/**
+ * Legacy fallback for older Steam Market edges where `/market/actions` is unavailable (404).
+ */
+async function fetchAllMyMarketListingsLegacy(options?: {
+  signal?: AbortSignal;
+  onProgress?: (loaded: number, total: number) => void;
+  onRateLimit?: (waitMs: number, attempt: number) => void;
+  onDebug?: (msg: string) => void;
+}): Promise<MarketListingItem[]> {
+  const seenIds = new Set<string>();
+  const result: MarketListingItem[] = [];
+  const pageSize = 100;
+  let start = 0;
+  let totalCount = 0;
+  let pageGuard = 0;
+  let useRenderEndpoint = true;
+
+  while (pageGuard < 50) {
+    pageGuard += 1;
+    const url = useRenderEndpoint
+      ? `https://steamcommunity.com/market/mylistings/render/?query=&start=${start}&count=${pageSize}`
+      : `https://steamcommunity.com/market/mylistings/?start=${start}&count=${pageSize}&norender=1`;
+
+    const res = await fetchWithRateLimitRetry(url, { method: 'GET' }, options);
+
+    if (res.status === 429) {
+      throw new SteamRateLimitError('获取我的挂单列表触发 Steam 429 限流，请稍后再试', 429);
+    }
+    if (!res.ok) {
+      if (useRenderEndpoint && start === 0) {
+        useRenderEndpoint = false;
+        pageGuard -= 1;
+        continue;
+      }
+      throw new Error(`获取我的挂单失败 (HTTP ${res.status})`);
+    }
+
+    const data = (await res.json()) as RawSteamMyListingsResponse;
+    let parsed = parseMyListingsResponse(data);
+
+    if (
+      start === 0 &&
+      useRenderEndpoint &&
+      parsed.active.length === 0 &&
+      parsed.toConfirm.length === 0 &&
+      parsed.onHold.length === 0
+    ) {
+      const fallbackUrl = `https://steamcommunity.com/market/mylistings/?start=0&count=${pageSize}&norender=1`;
+      const fbRes = await fetchWithRateLimitRetry(fallbackUrl, { method: 'GET' }, options);
+      if (fbRes.ok) {
+        const fbData = (await fbRes.json()) as RawSteamMyListingsResponse;
+        const fbParsed = parseMyListingsResponse(fbData);
+        if (
+          fbParsed.active.length > 0 ||
+          fbParsed.toConfirm.length > 0 ||
+          fbParsed.onHold.length > 0
+        ) {
+          useRenderEndpoint = false;
+          parsed = fbParsed;
+        } else if (options?.onDebug) {
+          options.onDebug(
+            `旧接口返回键: render=[${Object.keys(data || {}).join(',')}], total=${data?.total_count ?? '?'}`,
+          );
+        }
+      }
+    }
+
+    if (start === 0) {
+      totalCount = parsed.totalCount;
+      for (const item of [...parsed.toConfirm, ...parsed.onHold]) {
+        if (!seenIds.has(item.listingid)) {
+          seenIds.add(item.listingid);
+          result.push(item);
+        }
+      }
+    }
+
+    for (const item of parsed.active) {
+      if (!seenIds.has(item.listingid)) {
+        seenIds.add(item.listingid);
+        result.push(item);
+      }
+    }
+
+    const activeLoaded = start + parsed.active.length;
+    options?.onProgress?.(Math.min(activeLoaded, Math.max(totalCount, activeLoaded)), totalCount);
+
+    if (parsed.active.length === 0 || activeLoaded >= totalCount) {
+      break;
+    }
+
+    start += pageSize;
+    await sleepWithAbort(350, options?.signal);
+  }
+
+  return result;
+}
+
+/**
+ * Fetches ALL of the logged-in user's Steam Market sell listings (active + awaiting confirmation + on hold).
+ * Uses Steam's 2026 SSR `/market/actions?q=QueryMyListings` endpoint (matching `/market/activelistings`),
+ * falling back to legacy `/market/mylistings/` only if `/market/actions` returns HTTP 404.
+ */
+export async function fetchAllMyMarketListings(options?: {
+  signal?: AbortSignal;
+  onProgress?: (loaded: number, total: number) => void;
+  onRateLimit?: (waitMs: number, attempt: number) => void;
+  onDebug?: (msg: string) => void;
+}): Promise<MarketListingItem[]> {
+  try {
+    const activeRes = await fetchSsrListingCategory('active', 'active', {
+      signal: options?.signal,
+      onProgress: options?.onProgress,
+      onRateLimit: options?.onRateLimit,
+    });
+
+    const seenIds = new Set<string>();
+    const combined: MarketListingItem[] = [];
+
+    // Also load pending confirmation & on-hold listings (non-fatal if empty or errored)
+    for (const extra of [
+      { category: 'pendingconfirmation' as const, status: 'to_confirm' as const },
+      { category: 'onhold' as const, status: 'on_hold' as const },
+    ]) {
+      try {
+        const res = await fetchSsrListingCategory(extra.category, extra.status, {
+          signal: options?.signal,
+          onRateLimit: options?.onRateLimit,
+        });
+        for (const item of res.items) {
+          if (!seenIds.has(item.listingid)) {
+            seenIds.add(item.listingid);
+            combined.push(item);
+          }
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        options?.onDebug?.(
+          `附加载入 ${extra.category} 跳过：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    for (const item of activeRes.items) {
+      if (!seenIds.has(item.listingid)) {
+        seenIds.add(item.listingid);
+        combined.push(item);
+      }
+    }
+
+    options?.onProgress?.(combined.length, Math.max(activeRes.total, combined.length));
+    return combined;
+  } catch (err) {
+    if (err instanceof SteamSsrHttpError && err.status === 404) {
+      options?.onDebug?.('新版 /market/actions 返回 404，回退到旧版 /market/mylistings/ 接口');
+      return fetchAllMyMarketListingsLegacy(options);
+    }
+    throw err;
+  }
+}
+
+export interface RemoveListingParams {
+  sessionId?: string;
+  listingid: string;
+  signal?: AbortSignal;
+  onRateLimit?: (waitMs: number, attempt: number) => void;
+}
+
+export interface RemoveListingResponse {
+  ok: boolean;
+  rateLimited: boolean;
+  message: string;
+}
+
+async function removeMarketListingLegacy(
+  params: RemoveListingParams,
+): Promise<RemoveListingResponse> {
+  const url = `https://steamcommunity.com/market/removelisting/${encodeURIComponent(params.listingid)}`;
+  const body = new URLSearchParams({
+    sessionid: params.sessionId || '',
+  });
+
+  const res = await fetchWithRateLimitRetry(
+    url,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: body.toString(),
+    },
+    {
+      signal: params.signal,
+      maxRetries: 2,
+      onRateLimit: params.onRateLimit,
+    },
+  );
+
+  let payload: { success?: boolean | number; message?: string } | null = null;
+  try {
+    const parsed = (await res.json()) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      payload = parsed as { success?: boolean | number; message?: string };
+    }
+  } catch {
+    payload = null;
+  }
+
+  if (res.status === 429) {
+    return {
+      ok: false,
+      rateLimited: true,
+      message: payload?.message || 'HTTP 429 请求过于频繁，请稍后重试',
+    };
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      rateLimited: false,
+      message: payload?.message || `HTTP ${res.status} 下架请求失败`,
+    };
+  }
+
+  if (payload && payload.success === false) {
+    const errMsg = payload.message || 'Steam 拒绝了下架请求';
+    return {
+      ok: false,
+      rateLimited: /too many requests|频繁|速率|rate limit/i.test(errMsg),
+      message: errMsg,
+    };
+  }
+
+  return {
+    ok: true,
+    rateLimited: false,
+    message: '已下架并退回库存',
+  };
+}
+
+/**
+ * Cancels / removes a single Steam Community Market listing via Steam's 2026 SSR
+ * `POST https://steamcommunity.com/market/actions` (`CancelSellListing`),
+ * falling back to legacy `/market/removelisting/{listingid}` only if `/market/actions` returns 404.
+ */
+export async function removeMarketListing(
+  params: RemoveListingParams,
+): Promise<RemoveListingResponse> {
+  try {
+    const eResult = await callMarketSsrMutationAction<number>(
+      'CancelSellListing',
+      [params.listingid],
+      {
+        signal: params.signal,
+        maxRetries: 2,
+        onRateLimit: params.onRateLimit,
+      },
+    );
+
+    if (eResult === 1) {
+      return {
+        ok: true,
+        rateLimited: false,
+        message: '已下架并退回库存',
+      };
+    }
+
+    return {
+      ok: false,
+      rateLimited: eResult === 84, // EResult.RateLimitExceeded = 84
+      message:
+        eResult === 84
+          ? 'Steam 触发操作速率限制 (EResult 84)，请稍后重试'
+          : `Steam 拒绝下架请求 (EResult ${eResult})`,
+    };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    if (err instanceof SteamRateLimitError) {
+      return {
+        ok: false,
+        rateLimited: true,
+        message: err.message,
+      };
+    }
+    if (err instanceof SteamSsrHttpError && err.status === 404 && params.sessionId) {
+      return removeMarketListingLegacy(params);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      rateLimited: /429|rate limit|too many requests|频繁|速率/i.test(msg),
+      message: msg,
+    };
+  }
 }

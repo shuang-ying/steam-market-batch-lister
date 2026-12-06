@@ -241,6 +241,37 @@ export interface SupportedGameTab {
   defaultContextId: string;
 }
 
+export type MarketListingStatus = 'active' | 'to_confirm' | 'on_hold';
+
+export interface MarketListingItem {
+  listingid: string;
+  status: MarketListingStatus;
+  appid: number;
+  appName: string;
+  contextid: string;
+  assetid: string;
+  amount: number;
+  marketHashName: string;
+  displayName: string;
+  typeText: string;
+  iconUrl: string;
+  nameColor: string;
+  /** Seller receives in minor currency units (cents) */
+  sellerReceivesCents: number;
+  /** Total fee in minor currency units (cents) */
+  feeCents: number;
+  /** Buyer pays = sellerReceivesCents + feeCents */
+  buyerPaysCents: number;
+  /** Decoded Steam currency ID (e.g. 23 = CNY, 24 = INR, 1 = USD) if provided by Steam */
+  currencyId?: number;
+  /** Unix timestamp in seconds when listed (0 if unknown) */
+  timeCreated: number;
+  /** Selection state in UI */
+  selected: boolean;
+  /** Optional current market quote for overpriced comparison */
+  currentLowestCents: number | null;
+}
+
 export const FEATURED_GAMES: SupportedGameTab[] = [
   { appid: 730, name: 'Counter-Strike 2', shortName: 'CS2', defaultContextId: '2' },
   { appid: 570, name: 'Dota 2', shortName: 'Dota 2', defaultContextId: '2' },
