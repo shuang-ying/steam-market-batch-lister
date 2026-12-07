@@ -89,7 +89,7 @@ const SettingsContent = () => {
     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
       <Field
         label="使用说明"
-        description="① 在「个人资料 → 库存」点击「⚡ 市场批量上架」可批量上架（支持 CS2 / Dota 2 / TF2 / Steam 通用及任意游戏）；② 在「社区市场 → 我的出售挂单」点击「⚡ 批量下架挂单」可批量撤单并对比现价。"
+        description="① 在「个人资料 → 库存」点击「⚡ 市场批量上架」可批量上架（支持 CS2 / Dota 2 / TF2 / Steam 通用及任意游戏）；② 在「社区市场 → 我的上架物品」点击「⚡ 批量改价 / 下架」可原地批量改价与批量撤单。"
       />
 
       <Field

@@ -24,8 +24,11 @@ import {
 } from '../webview/inventory.ts';
 import {
   decodeSteamListingCurrencyId,
+  groupMarketListings,
+  interpretUpdateSellListingPriceResult,
   parseMyListingsResponse,
   parseSsrMyListingsResponse,
+  parseSsrOrderBookPayload,
 } from '../webview/market-api.ts';
 import {
   buildSteamMultisellUrl,
@@ -46,6 +49,7 @@ import {
   formatSellDepthTooltip,
   parseSellOrderGraph,
   parseSteamPriceToCents,
+  resolveListingRepricePrice,
   resolveStrategyPrice,
 } from '../webview/pricing.ts';
 
@@ -858,12 +862,195 @@ test('parseSsrMyListingsResponse parses Steam 2026 SSR QueryMyListings payload w
   assert.equal(first.feeCents, 1050);
   assert.equal(first.buyerPaysCents, 8050);
   assert.equal(first.currentLowestCents, 7900);
+  assert.equal(first.rawCurrencyId, 2024);
+  assert.equal(first.canReprice, true);
+  assert.equal(first.hasPendingPriceChange, false);
 
   const second = ssrParsed.items[1];
   assert.equal(second.listingid, '698765432102');
   assert.equal(second.status, 'to_confirm');
+  assert.equal(second.canReprice, false);
   assert.equal(second.currencyId, 23);
+  assert.equal(second.rawCurrencyId, 2023);
   assert.equal(second.sellerReceivesCents, 100);
   assert.equal(second.buyerPaysCents, 115);
   assert.equal(second.currentLowestCents, null);
+});
+
+test('Batch reprice calculator and Steam 2026 UpdateSellListingPrice response interpreter', () => {
+  const baseParams = {
+    currentBuyerPerUnitCents: 1000,
+    currentLowestCents: 950,
+    publisherFeePercent: 0.1,
+  };
+  const baseOpts = {
+    offsetCents: -50,
+    percent: 90,
+    fixedPriceCents: 800,
+    roundToWholeUnits: false,
+  };
+
+  // lowest_sell_minus_1 -> <= 949
+  const undercutLowest = resolveListingRepricePrice('lowest_sell_minus_1', baseParams, CNY_WALLET, baseOpts);
+  assert.ok(undercutLowest);
+  assert.ok(undercutLowest.buyerPaysCents <= 949 && undercutLowest.buyerPaysCents >= 947);
+
+  // lowest_sell -> <= 950
+  const followLowest = resolveListingRepricePrice('lowest_sell', baseParams, CNY_WALLET, baseOpts);
+  assert.ok(followLowest);
+  assert.ok(followLowest.buyerPaysCents <= 950 && followLowest.buyerPaysCents >= 948);
+
+  // offset_current (-50 cents from 1000 -> ~950)
+  const offsetRes = resolveListingRepricePrice('offset_current', baseParams, CNY_WALLET, baseOpts);
+  assert.ok(offsetRes);
+  assert.ok(offsetRes.buyerPaysCents <= 950 && offsetRes.buyerPaysCents >= 948);
+
+  // percent_current (90% of 1000 -> ~900)
+  const pctRes = resolveListingRepricePrice('percent_current', baseParams, CNY_WALLET, baseOpts);
+  assert.ok(pctRes);
+  assert.ok(pctRes.buyerPaysCents <= 900 && pctRes.buyerPaysCents >= 898);
+
+  // fixed_buyer (800) & fixed_seller (800 -> buyer 920)
+  const fixedBuyer = resolveListingRepricePrice('fixed_buyer', baseParams, CNY_WALLET, baseOpts);
+  assert.ok(fixedBuyer && fixedBuyer.buyerPaysCents <= 800 && fixedBuyer.buyerPaysCents >= 798);
+  const fixedSeller = resolveListingRepricePrice('fixed_seller', baseParams, CNY_WALLET, baseOpts);
+  assert.ok(fixedSeller);
+  assert.equal(fixedSeller.sellerReceivesCents, 800);
+  assert.equal(fixedSeller.buyerPaysCents, 920);
+
+  // Per-row manual override takes priority over strategy
+  const manualRes = resolveListingRepricePrice(
+    'lowest_sell',
+    { ...baseParams, manualNewBuyerCents: 1200 },
+    CNY_WALLET,
+    baseOpts,
+  );
+  assert.ok(manualRes && manualRes.buyerPaysCents <= 1200 && manualRes.buyerPaysCents >= 1198);
+
+  // Whole-unit snapping snaps sellerReceives to multiples of 100
+  const wholeRes = resolveListingRepricePrice(
+    'lowest_sell_minus_1',
+    baseParams,
+    CNY_WALLET,
+    { ...baseOpts, roundToWholeUnits: true },
+  );
+  assert.ok(wholeRes);
+  assert.equal(wholeRes.sellerReceivesCents % 100, 0);
+
+  // Interpret UpdateSellListingPrice responses
+  const okNow = interpretUpdateSellListingPriceResult(
+    { eResult: 1, eUpdateResult: 1, nPrice: 825, bRequiresConfirmation: false },
+    825,
+  );
+  assert.equal(okNow.ok, true);
+  assert.equal(okNow.requiresConfirmation, false);
+  assert.equal(okNow.finalSellerPriceCents, 825);
+
+  const okMobile = interpretUpdateSellListingPriceResult(
+    { eResult: 1, eUpdateResult: 1, nPrice: 700, bRequiresConfirmation: true, eConfirmationMethod: 2 },
+    700,
+  );
+  assert.equal(okMobile.ok, true);
+  assert.equal(okMobile.requiresConfirmation, true);
+  assert.equal(okMobile.confirmationMethod, 'mobile');
+
+  const cooldown = interpretUpdateSellListingPriceResult(
+    { eResult: 1, eUpdateResult: 84, csecCooldown: 185 },
+    700,
+  );
+  assert.equal(cooldown.ok, false);
+  assert.equal(cooldown.rateLimited, true);
+  assert.equal(cooldown.cooldownSec, 185);
+  assert.ok(cooldown.message.includes('4 分钟'));
+
+  const walletLimit = interpretUpdateSellListingPriceResult({ eResult: 1, eUpdateResult: 78 }, 999999);
+  assert.equal(walletLimit.ok, false);
+  assert.equal(walletLimit.rateLimited, false);
+  assert.ok(walletLimit.message.includes('钱包限额'));
+});
+
+test('groupMarketListings stacks identical listings highest-price-first and preserves quantity selection; buy_order_graph parses descending tiers', () => {
+  const raw = parseSsrMyListingsResponse(
+    {
+      eResult: 1,
+      bMore: false,
+      cTotalListings: 3,
+      rgListings: [
+        {
+          listing: { listingid: 'L1', time_created: 200, currencyid: '2023', price: '85', steam_fee: '5', publisher_fee: '10', status: 1 },
+          description: { appid: 753, market_hash_name: 'Card-A', market_name: '卡牌 A' },
+        },
+        {
+          listing: { listingid: 'L2', time_created: 100, currencyid: '2023', price: '100', steam_fee: '5', publisher_fee: '10', status: 1 },
+          description: { appid: 753, market_hash_name: 'Card-A', market_name: '卡牌 A' },
+        },
+        {
+          listing: { listingid: 'L3', time_created: 150, currencyid: '2023', price: '100', steam_fee: '5', publisher_fee: '10', status: 17 },
+          description: { appid: 753, market_hash_name: 'Card-A', market_name: '卡牌 A' },
+        },
+      ],
+    },
+    'active',
+  );
+
+  const groups = groupMarketListings(raw.items);
+  assert.equal(groups.length, 2); // active group (2 items) + to_confirm group (1 item)
+  const activeGroup = groups.find((g) => g.status === 'active')!;
+  assert.equal(activeGroup.items.length, 2);
+  assert.equal(activeGroup.quantityToProcess, 2);
+  // Highest buyer price first: L2 (115) before L1 (100)
+  assert.equal(activeGroup.items[0].listingid, 'L2');
+  assert.equal(activeGroup.items[1].listingid, 'L1');
+
+  // Preserve selection, manual price, and clamp quantityToProcess after one item is removed
+  activeGroup.selected = true;
+  activeGroup.quantityToProcess = 2;
+  activeGroup.manualNewBuyerCents = 94;
+  const remaining = raw.items.filter((x) => x.listingid !== 'L2');
+  const nextGroups = groupMarketListings(remaining, groups);
+  const nextActive = nextGroups.find((g) => g.status === 'active')!;
+  assert.equal(nextActive.selected, true);
+  assert.equal(nextActive.quantityToProcess, 1);
+  assert.equal(nextActive.manualNewBuyerCents, 94);
+
+  // Descending buy_order_graph tiers (cumulative quantities)
+  const buyLevels = parseSellOrderGraph(
+    [
+      [0.82, 27, '27 buy orders at ¥0.82 or higher'],
+      [0.81, 34, '34 buy orders at ¥0.81 or higher'],
+      [0.80, 39, '39 buy orders at ¥0.80 or higher'],
+    ],
+    10,
+  );
+  assert.equal(buyLevels.length, 3);
+  assert.equal(buyLevels[0].priceCents, 82);
+  assert.equal(buyLevels[0].tierQty, 27);
+  assert.equal(buyLevels[1].priceCents, 81);
+  assert.equal(buyLevels[1].tierQty, 7);
+  assert.equal(buyLevels[2].priceCents, 80);
+  assert.equal(buyLevels[2].tierQty, 5);
+
+  // Steam 2026 SSR `/market/orderbook?q=Load` compact pair arrays (non-cumulative per-tier counts)
+  const ob = parseSsrOrderBookPayload({
+    success: true,
+    data: {
+      amtMaxBuyOrder: 82,
+      amtMinSellOrder: 95,
+      eCurrency: 23,
+      rgCompactSellOrders: [95, 7, 96, 7, 99, 2, 103, 1],
+      rgCompactBuyOrders: [82, 27, 81, 7, 80, 5],
+    },
+  });
+  assert.equal(ob.ok, true);
+  assert.equal(ob.eCurrency, 23);
+  assert.equal(ob.lowestSellCents, 95);
+  assert.equal(ob.highestBuyCents, 82);
+  assert.equal(ob.sellOrderLevels.length, 4);
+  assert.equal(ob.sellOrderLevels[0].priceCents, 95);
+  assert.equal(ob.sellOrderLevels[0].tierQty, 7);
+  assert.equal(ob.sellOrderLevels[1].cumulativeQty, 14);
+  assert.equal(ob.buyOrderLevels.length, 3);
+  assert.equal(ob.buyOrderLevels[0].priceCents, 82);
+  assert.equal(ob.buyOrderLevels[0].tierQty, 27);
+  assert.equal(ob.buyOrderLevels[2].cumulativeQty, 39);
 });

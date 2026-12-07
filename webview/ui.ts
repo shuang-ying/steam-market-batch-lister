@@ -113,6 +113,7 @@ export class BatchListerUI {
   private currentAppName = '未扫描';
   private totalScannedAssets = 0;
   private searchQuery = '';
+  private expandedGroupKeys = new Set<string>();
   private logs: LogEntry[] = [];
   private failedQueue: FailedSellItem[] = [];
   private historyRecords: ListingHistoryRecord[] = [];
@@ -344,7 +345,7 @@ export class BatchListerUI {
                   <th style="width: 92px;">预计实收</th>
                   <th style="width: 84px;">成本价(¥)</th>
                   <th style="width: 66px;">余额率</th>
-                  <th style="width: 48px; text-align: center;">查价</th>
+                  <th style="width: 78px; text-align: center;">盘口/查</th>
                 </tr>
               </thead>
               <tbody id="smbl-tbody"></tbody>
@@ -904,7 +905,37 @@ export class BatchListerUI {
     });
 
     tbody.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]');
+      const targetEl = e.target as HTMLElement;
+
+      // Clicking a price tier row inside the expanded orderbook drawer sets that manual price
+      const obRow = targetEl.closest<HTMLTableRowElement>('tr[data-ob-price-cents]');
+      if (obRow) {
+        const drawerTr = obRow.closest<HTMLTableRowElement>('tr[data-group-key]');
+        if (!drawerTr) return;
+        const group = this.groups.find((g) => g.groupKey === drawerTr.dataset.groupKey);
+        const cents = parseInt(obRow.dataset.obPriceCents || '', 10);
+        if (group && Number.isFinite(cents) && cents > 0) {
+          group.manualBuyerPriceCents = cents;
+          group.selected = true;
+          this.addLog('info', `[${group.displayName}] 已从盘口快速设定标价为 ${formatCents(cents, this.wallet)}`);
+          this.renderTable();
+          this.renderSummary();
+        }
+        return;
+      }
+
+      // Clicking the lowest-sell cell also toggles the orderbook drawer
+      const depthCell = targetEl.closest<HTMLTableCellElement>('td.smbl-depth-cell');
+      if (depthCell && !targetEl.closest('button, input')) {
+        const tr = depthCell.closest<HTMLTableRowElement>('tr[data-group-key]');
+        const group = tr ? this.groups.find((g) => g.groupKey === tr.dataset.groupKey) : null;
+        if (group) {
+          this.toggleGroupDepthDrawer(group);
+        }
+        return;
+      }
+
+      const btn = targetEl.closest<HTMLButtonElement>('button[data-action]');
       if (!btn) return;
       const tr = btn.closest<HTMLTableRowElement>('tr[data-group-key]');
       if (!tr) return;
@@ -917,6 +948,17 @@ export class BatchListerUI {
         group.manualBuyerPriceCents = null;
         this.renderTable();
         this.renderSummary();
+      } else if (btn.dataset.action === 'toggle-depth') {
+        this.toggleGroupDepthDrawer(group);
+      } else if (btn.dataset.action === 'quick-price') {
+        const cents = parseInt(btn.dataset.priceCents || '', 10);
+        if (Number.isFinite(cents) && cents > 0) {
+          group.manualBuyerPriceCents = cents;
+          group.selected = true;
+          this.addLog('info', `[${group.displayName}] 已快捷设定标价为 ${formatCents(cents, this.wallet)}`);
+          this.renderTable();
+          this.renderSummary();
+        }
       }
     });
 
@@ -1141,6 +1183,158 @@ export class BatchListerUI {
       }
       await sleepWithAbort(200, signal);
     }
+  }
+
+  private toggleGroupDepthDrawer(group: ItemGroup): void {
+    if (this.expandedGroupKeys.has(group.groupKey)) {
+      this.expandedGroupKeys.delete(group.groupKey);
+      this.renderTable();
+      return;
+    }
+    this.expandedGroupKeys.add(group.groupKey);
+    this.renderTable();
+
+    // Auto-fetch full histogram (sell + buy orderbook) if missing or only overview was fetched
+    const hasLevels =
+      (group.quote?.sellOrderLevels?.length ?? 0) > 0 ||
+      (group.quote?.buyOrderLevels?.length ?? 0) > 0;
+    if (!hasLevels && group.priceStatus !== 'loading' && this.isRunningTask === 'none') {
+      void this.fetchSingleGroupPrice(group, false);
+    }
+  }
+
+  private renderGroupDepthDrawerRow(
+    g: ItemGroup,
+    undercut: ReturnType<BatchListerUI['getGroupUndercut']>,
+    busy: boolean,
+  ): string {
+    const q = g.quote;
+    const sellLevels = q?.sellOrderLevels ?? [];
+    const buyLevels = q?.buyOrderLevels ?? [];
+    const step = this.wallet.zeroDecimal || this.settings?.roundToWholeUnits ? 100 : 1;
+    const marketUrl = `https://steamcommunity.com/market/listings/${g.appid}/${encodeURIComponent(g.marketHashName)}`;
+
+    const lowestSell = q?.lowestSellCents ?? null;
+    const highestBuy = q?.highestBuyCents ?? null;
+    const lowestMinus1 = lowestSell !== null ? Math.max(step, lowestSell - step) : null;
+    const anchorCents =
+      undercut && undercut.source === 'orderbook' ? undercut.anchorPriceCents : null;
+
+    let bodyHtml: string;
+    if (g.priceStatus === 'loading') {
+      bodyHtml = `<div class="smbl-muted" style="padding:8px 0;">正在拉取 Steam 市场出售与购买深度盘口（前 10 档）...</div>`;
+    } else if (sellLevels.length === 0 && buyLevels.length === 0) {
+      bodyHtml = `
+        <div class="smbl-muted" style="padding:6px 0;">
+          暂无完整盘口深度数据${q?.source === 'overview' ? '（当前仅查了概览价）' : ''}，请点击右上角「🔄 刷新盘口」获取。
+        </div>
+      `;
+    } else {
+      const renderRows = (
+        levels: NonNullable<typeof q>['sellOrderLevels'],
+        isSell: boolean,
+      ): string => {
+        if (!levels || levels.length === 0) {
+          return `<tr><td colspan="2" class="smbl-muted" style="text-align:center;">暂无挂单</td></tr>`;
+        }
+        return levels
+          .slice(0, 10)
+          .map((lv, idx) => {
+            let rowCls = 'smbl-ob-clickable';
+            let tag = '';
+            if (isSell && undercut?.source === 'orderbook' && undercut.anchorTierIndex !== null) {
+              if (idx < undercut.anchorTierIndex) {
+                rowCls += ' smbl-ob-bait';
+                tag = ' ⚠';
+              } else if (idx === undercut.anchorTierIndex) {
+                rowCls += ' smbl-ob-anchor';
+                tag = ' ★';
+              }
+            }
+            return `
+              <tr class="${rowCls}" data-ob-price-cents="${lv.priceCents}" title="点击直接采用 ${escapeHtml(formatCents(lv.priceCents, this.wallet))} 作为此物品标价">
+                <td style="text-align:left;">${escapeHtml(formatCents(lv.priceCents, this.wallet))}${tag}</td>
+                <td style="text-align:right;">${lv.tierQty}</td>
+              </tr>
+            `;
+          })
+          .join('');
+      };
+
+      bodyHtml = `
+        <div class="smbl-orderbook-grid">
+          <div class="smbl-ob-col">
+            <div class="smbl-ob-title">出售</div>
+            <table class="smbl-ob-table">
+              <thead>
+                <tr>
+                  <th style="text-align:left;">价格</th>
+                  <th style="text-align:right;">数量</th>
+                </tr>
+              </thead>
+              <tbody>${renderRows(sellLevels, true)}</tbody>
+            </table>
+          </div>
+          <div class="smbl-ob-col">
+            <div class="smbl-ob-title smbl-ob-buy">购买</div>
+            <table class="smbl-ob-table">
+              <thead>
+                <tr>
+                  <th style="text-align:left;">价格</th>
+                  <th style="text-align:right;">数量</th>
+                </tr>
+              </thead>
+              <tbody>${renderRows(buyLevels, false)}</tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    const quickBtns: string[] = [];
+    if (highestBuy !== null) {
+      quickBtns.push(
+        `<button type="button" class="smbl-quick-price-btn" data-action="quick-price" data-price-cents="${highestBuy}" title="按最高求购价秒出" ${busy ? 'disabled' : ''}>秒出 ${escapeHtml(formatCents(highestBuy, this.wallet))}</button>`,
+      );
+    }
+    if (lowestMinus1 !== null && lowestMinus1 !== lowestSell) {
+      quickBtns.push(
+        `<button type="button" class="smbl-quick-price-btn" data-action="quick-price" data-price-cents="${lowestMinus1}" title="比最低卖价低一档抢排第一" ${busy ? 'disabled' : ''}>低一档 ${escapeHtml(formatCents(lowestMinus1, this.wallet))}</button>`,
+      );
+    }
+    if (lowestSell !== null) {
+      quickBtns.push(
+        `<button type="button" class="smbl-quick-price-btn" data-action="quick-price" data-price-cents="${lowestSell}" title="跟随当前最低卖价" ${busy ? 'disabled' : ''}>最低卖 ${escapeHtml(formatCents(lowestSell, this.wallet))}</button>`,
+      );
+    }
+    if (anchorCents !== null && anchorCents !== lowestSell) {
+      quickBtns.push(
+        `<button type="button" class="smbl-quick-price-btn smbl-qp-anchor" data-action="quick-price" data-price-cents="${anchorCents}" title="跳过前排疑似压价单，按主力档定价" ${busy ? 'disabled' : ''}>🛡 主力档 ${escapeHtml(formatCents(anchorCents, this.wallet))}</button>`,
+      );
+    }
+
+    return `
+      <tr class="smbl-depth-drawer-row" data-group-key="${escapeHtml(g.groupKey)}">
+        <td colspan="10">
+          <div class="smbl-depth-drawer">
+            <div class="smbl-depth-drawer-head">
+              <div>
+                <span>起始价格：<strong>${escapeHtml(formatCents(lowestSell, this.wallet))}</strong></span>
+                <span style="margin-left:12px;">最高求购：<strong>${escapeHtml(formatCents(highestBuy, this.wallet))}</strong></span>
+                ${q?.volume ? `<span style="margin-left:12px;">24h 成交：<strong>${escapeHtml(q.volume)}</strong> 件</span>` : ''}
+                <span class="smbl-muted" style="margin-left:12px;">（点击任意价位行可直接设为上架标价）</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <a href="${escapeHtml(marketUrl)}" target="_blank" rel="noopener noreferrer" class="smbl-btn smbl-btn-ghost" style="padding:2px 8px;font-size:11.5px;text-decoration:none;">在社区市场查看 ↗</a>
+                <button type="button" class="smbl-btn" data-action="fetch-one" style="padding:2px 8px;font-size:11.5px;" ${busy ? 'disabled' : ''}>🔄 刷新盘口</button>
+              </div>
+            </div>
+            ${bodyHtml}
+            ${quickBtns.length > 0 ? `<div class="smbl-ob-quick-bar"><span class="smbl-muted" style="font-size:11.5px;">快捷定价：</span>${quickBtns.join('')}</div>` : ''}
+          </div>
+        </td>
+      </tr>
+    `;
   }
 
   private async fetchSingleGroupPrice(group: ItemGroup, forceRefresh: boolean): Promise<void> {
@@ -2191,6 +2385,9 @@ export class BatchListerUI {
           badges.push(`<span>${escapeHtml(g.typeText)}</span>`);
         }
 
+        const isExpanded = this.expandedGroupKeys.has(g.groupKey);
+        const drawerRowHtml = isExpanded ? this.renderGroupDepthDrawerRow(g, undercut, busy) : '';
+
         return `
           <tr data-group-key="${escapeHtml(g.groupKey)}" class="${g.selected ? 'smbl-row-selected' : ''}">
             <td style="text-align:center;">
@@ -2213,7 +2410,7 @@ export class BatchListerUI {
                 <span class="smbl-muted">/ ${g.assets.length}</span>
               </div>
             </td>
-            <td class="smbl-num smbl-depth-cell" title="${escapeHtml(depthTooltip)}">
+            <td class="smbl-num smbl-depth-cell" title="${escapeHtml(depthTooltip)}（点击展开完整出售/购买价格表）">
               <div class="smbl-price-sell${undercutSkipped ? ' smbl-price-struck' : ''}">${escapeHtml(lowestSellText)}</div>
               ${
                 undercut
@@ -2255,10 +2452,12 @@ export class BatchListerUI {
             <td class="smbl-num ${ratioCls}" title="${balanceRatio ? `成本 ¥${g.costPriceCny} ÷ 实收 ${formatCnyYuan(sellerCny)} = ${balanceRatio.formatted}` : '填入成本价后自动计算'}">
               ${balanceRatio ? balanceRatio.formatted : '--'}
             </td>
-            <td style="text-align:center;">
+            <td style="text-align:center;white-space:nowrap;">
+              <button type="button" class="smbl-expand-btn${isExpanded ? ' smbl-expanded' : ''}" data-action="toggle-depth" title="${isExpanded ? '收起出售/购买价格数量表' : '展开出售/购买前10档价格数量表'}" style="margin-right:4px;">${isExpanded ? '▼' : '▶'}</button>
               <button type="button" class="smbl-btn" data-action="fetch-one" title="查询此物品完整挂单价" style="padding:3px 7px;" ${busy ? 'disabled' : ''}>查</button>
             </td>
           </tr>
+          ${drawerRowHtml}
         `;
       })
       .join('');

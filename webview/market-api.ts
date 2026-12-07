@@ -1,7 +1,12 @@
 import { buildSteamIconUrl } from './inventory';
-import { parseSellOrderGraph, parseSteamPriceToCents } from './pricing';
+import {
+  parseCompactOrderBook,
+  parseSellOrderGraph,
+  parseSteamPriceToCents,
+} from './pricing';
 import {
   FEATURED_GAMES,
+  type MarketListingGroup,
   type MarketListingItem,
   type MarketListingStatus,
   type MarketPriceQuote,
@@ -248,6 +253,7 @@ async function fetchOrderHistogram(
   lowestSellCents: number | null;
   highestBuyCents: number | null;
   sellOrderLevels: SellOrderLevel[];
+  buyOrderLevels: SellOrderLevel[];
 }> {
   const params = new URLSearchParams({
     country: wallet.country,
@@ -269,10 +275,11 @@ async function fetchOrderHistogram(
     lowest_sell_order?: string | number | null;
     highest_buy_order?: string | number | null;
     sell_order_graph?: unknown;
+    buy_order_graph?: unknown;
   };
 
   if (!data || (data.success !== 1 && data.success !== true)) {
-    return { lowestSellCents: null, highestBuyCents: null, sellOrderLevels: [] };
+    return { lowestSellCents: null, highestBuyCents: null, sellOrderLevels: [], buyOrderLevels: [] };
   }
 
   const parseOrderInt = (v: string | number | null | undefined): number | null => {
@@ -284,12 +291,104 @@ async function fetchOrderHistogram(
   return {
     lowestSellCents: parseOrderInt(data.lowest_sell_order),
     highestBuyCents: parseOrderInt(data.highest_buy_order),
-    sellOrderLevels: parseSellOrderGraph(data.sell_order_graph, 8),
+    sellOrderLevels: parseSellOrderGraph(data.sell_order_graph, 10),
+    buyOrderLevels: parseSellOrderGraph(data.buy_order_graph, 10),
   };
 }
 
+export interface RawSteamSsrOrderBookData {
+  amtMaxBuyOrder?: number | null;
+  amtMinSellOrder?: number | null;
+  eCurrency?: number | null;
+  cBuyOrders?: number | null;
+  cSellOrders?: number | null;
+  rgCompactBuyOrders?: unknown;
+  rgCompactSellOrders?: unknown;
+}
+
+export interface RawSteamSsrOrderBookResponse {
+  success?: boolean;
+  data?: RawSteamSsrOrderBookData | null;
+}
+
+/**
+ * Pure parser for Steam 2026 SSR `/market/orderbook?q=Load&qp=[appid, marketHashName]` response.
+ */
+export function parseSsrOrderBookPayload(
+  raw: RawSteamSsrOrderBookResponse | null | undefined,
+): {
+  ok: boolean;
+  eCurrency: number | null;
+  lowestSellCents: number | null;
+  highestBuyCents: number | null;
+  sellOrderLevels: SellOrderLevel[];
+  buyOrderLevels: SellOrderLevel[];
+} {
+  const book = raw?.success ? raw.data : null;
+  if (!book || typeof book !== 'object') {
+    return {
+      ok: false,
+      eCurrency: null,
+      lowestSellCents: null,
+      highestBuyCents: null,
+      sellOrderLevels: [],
+      buyOrderLevels: [],
+    };
+  }
+
+  const sellOrderLevels = parseCompactOrderBook(book.rgCompactSellOrders, 10);
+  const buyOrderLevels = parseCompactOrderBook(book.rgCompactBuyOrders, 10);
+
+  const rawMinSell = Number(book.amtMinSellOrder ?? 0);
+  const rawMaxBuy = Number(book.amtMaxBuyOrder ?? 0);
+  const lowestSellCents =
+    Number.isFinite(rawMinSell) && rawMinSell > 0
+      ? Math.round(rawMinSell)
+      : sellOrderLevels[0]?.priceCents ?? null;
+  const highestBuyCents =
+    Number.isFinite(rawMaxBuy) && rawMaxBuy > 0
+      ? Math.round(rawMaxBuy)
+      : buyOrderLevels[0]?.priceCents ?? null;
+  const eCurrency =
+    book.eCurrency !== undefined && book.eCurrency !== null && Number(book.eCurrency) > 0
+      ? Math.round(Number(book.eCurrency))
+      : null;
+
+  return {
+    ok: true,
+    eCurrency,
+    lowestSellCents,
+    highestBuyCents,
+    sellOrderLevels,
+    buyOrderLevels,
+  };
+}
+
+const MARKET_SSR_ORDERBOOK_ROUTE = 'https://steamcommunity.com/market/orderbook';
+
+async function fetchSsrOrderBook(
+  appid: number,
+  marketHashName: string,
+  options?: {
+    signal?: AbortSignal;
+    onRateLimit?: (waitMs: number, attempt: number) => void;
+  },
+): Promise<ReturnType<typeof parseSsrOrderBookPayload>> {
+  const raw = await callMarketSsrQueryAction<RawSteamSsrOrderBookResponse>(
+    'Load',
+    [appid, marketHashName],
+    {
+      route: MARKET_SSR_ORDERBOOK_ROUTE,
+      signal: options?.signal,
+      maxRetries: 3,
+      onRateLimit: options?.onRateLimit,
+    },
+  );
+  return parseSsrOrderBookPayload(raw);
+}
+
 export interface FetchQuoteOptions {
-  /** When true, always ensure highest_buy_order is queried via itemordershistogram. */
+  /** When true, always ensure highest_buy_order is queried. */
   includeBuyOrder: boolean;
   forceRefresh?: boolean;
   signal?: AbortSignal;
@@ -297,11 +396,11 @@ export interface FetchQuoteOptions {
 }
 
 /**
- * Fetches market quote for an item with smart caching & request minimization:
- * - If item_nameid is already cached OR includeBuyOrder is true, queries itemordershistogram
- *   (which returns BOTH exact lowest_sell_order and highest_buy_order in integer cents).
- * - If non-commodity item histogram lacks lowest_sell_order, falls back to priceoverview.
- * - If includeBuyOrder is false and item_nameid is not cached, uses 1-call priceoverview.
+ * Fetches market quote for an item with smart caching & 1-call orderbook retrieval:
+ * - Primary (Steam 2026 SSR): `GET /market/orderbook?q=Load&qp=[appid, marketHashName]` returns
+ *   exact integer `amtMinSellOrder`, `amtMaxBuyOrder`, AND top-10 sell/buy orderbook depth in 1 call
+ *   (works for both commodity items AND non-commodity skins without scraping `item_nameid`).
+ * - Fallback (legacy Steam edges or currency mismatch): `itemordershistogram` / `priceoverview`.
  */
 export async function fetchMarketQuote(
   appid: number,
@@ -321,6 +420,32 @@ export async function fetchMarketQuote(
     return cached;
   }
 
+  // 1. Primary: Steam 2026 SSR 1-call `/market/orderbook?q=Load`
+  try {
+    const ob = await fetchSsrOrderBook(appid, marketHashName, options);
+    const currencyMatches =
+      !wallet.walletDetected || !ob.eCurrency || ob.eCurrency === wallet.currency;
+
+    if (ob.ok && currencyMatches && (ob.lowestSellCents !== null || ob.highestBuyCents !== null)) {
+      const quote: MarketPriceQuote = {
+        lowestSellCents: ob.lowestSellCents,
+        highestBuyCents: ob.highestBuyCents,
+        medianCents: null,
+        sellOrderLevels: ob.sellOrderLevels,
+        buyOrderLevels: ob.buyOrderLevels,
+        source: 'histogram',
+        fetchedAt: Date.now(),
+      };
+      memoryQuoteCache.set(quoteKey, quote);
+      return quote;
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    if (err instanceof SteamRateLimitError) throw err;
+    // Otherwise fall through to legacy histogram / priceoverview fallback
+  }
+
+  // 2. Fallback: legacy item_nameid -> itemordershistogram / priceoverview
   const cachedNameId = getCachedItemNameId(appid, marketHashName);
   const shouldUseHistogram = options.includeBuyOrder || Boolean(cachedNameId);
 
@@ -351,6 +476,7 @@ export async function fetchMarketQuote(
         highestBuyCents: hist.highestBuyCents,
         medianCents,
         sellOrderLevels: hist.sellOrderLevels,
+        buyOrderLevels: hist.buyOrderLevels,
         volume,
         source,
         fetchedAt: Date.now(),
@@ -766,10 +892,40 @@ export function parseSsrMyListingsResponse(
     const feeCents = Math.max(0, steamFee + pubFee);
     const buyerPaysCents = sellerReceivesCents + feeCents;
 
+    // Steam Cgz1jbTQ.js Et(): per-unit seller/buyer prices used by UpdateSellListingPrice
+    const hasPerUnit =
+      core.original_price_per_unit !== undefined &&
+      core.original_price_per_unit !== null &&
+      String(core.original_price_per_unit) !== '';
+    const sellerPerUnitCents = Math.max(
+      0,
+      hasPerUnit
+        ? parseSafeInt(core.original_price_per_unit)
+        : Math.round(sellerReceivesCents / amount),
+    );
+    const perUnitFeeCents = hasPerUnit
+      ? Math.max(0, parseSafeInt(core.steam_fee_per_unit) + parseSafeInt(core.publisher_fee_per_unit))
+      : Math.round(feeCents / amount);
+    const buyerPerUnitCents = sellerPerUnitCents + perUnitFeeCents;
+
+    const rawCurrencyIdParsed = parseSafeInt(core.currencyid);
     const currencyId = decodeSteamListingCurrencyId(core.currencyid);
-    // Steam CTQlMLAb.js: status === 17 means pending confirmation
+    const rawCurrencyId =
+      rawCurrencyIdParsed > 0
+        ? rawCurrencyIdParsed
+        : currencyId
+          ? currencyId >= 2000
+            ? currencyId
+            : currencyId + 2000
+          : undefined;
+    const rawStatus =
+      core.status !== undefined && core.status !== null ? Number(core.status) : undefined;
+    // Steam CTQlMLAb.js: status === 17 means pending confirmation; Cgz1jbTQ.js: status 1 or 2 can reprice
     const effectiveStatus: MarketListingStatus =
-      categoryStatus === 'active' && core.status === 17 ? 'to_confirm' : categoryStatus;
+      categoryStatus === 'active' && rawStatus === 17 ? 'to_confirm' : categoryStatus;
+    const canReprice =
+      effectiveStatus === 'active' &&
+      (rawStatus === undefined || rawStatus === 1 || rawStatus === 2);
 
     let currentLowestCents: number | null = null;
     if (
@@ -787,6 +943,9 @@ export function parseSsrMyListingsResponse(
     items.push({
       listingid,
       status: effectiveStatus,
+      rawStatus,
+      canReprice,
+      hasPendingPriceChange: Boolean(core.has_pending_price_change),
       appid,
       appName,
       contextid,
@@ -804,12 +963,16 @@ export function parseSsrMyListingsResponse(
           ? `#${asset.name_color.replace(/^#/, '')}`
           : '#d2d2d2',
       sellerReceivesCents,
+      sellerPerUnitCents,
       feeCents,
       buyerPaysCents,
+      buyerPerUnitCents,
       currencyId,
+      rawCurrencyId,
       timeCreated: Math.max(0, parseSafeInt(core.time_created)),
       selected: false,
       currentLowestCents,
+      manualNewBuyerCents: null,
     });
   }
 
@@ -1533,4 +1696,308 @@ export async function removeMarketListing(
       message: msg,
     };
   }
+}
+
+// ============= Steam 2026 SSR In-Place Reprice APIs =============
+
+export interface SteamSsrFeeStructure {
+  steamFeeRate: number;
+  publisherFeeRate: number;
+}
+
+const memoryFeeStructureCache = new Map<string, SteamSsrFeeStructure>();
+
+/**
+ * Fetches exact Steam + publisher fee rates for a given appid via official
+ * `QueryFeeStructure(appid, eCurrency)` action, cached per appid & currency.
+ */
+export async function fetchMarketFeeStructure(
+  appid: number,
+  eCurrency: number,
+  options?: { signal?: AbortSignal },
+): Promise<SteamSsrFeeStructure | null> {
+  if (!appid || !eCurrency) return null;
+  const cacheKey = `${appid}:${eCurrency}`;
+  const cached = memoryFeeStructureCache.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const raw = await callMarketSsrQueryAction<{
+      steam_fee?: { fee_rate?: number };
+      publisher_fee?: { fee_rate?: number };
+    }>('QueryFeeStructure', [appid, eCurrency], {
+      signal: options?.signal,
+      maxRetries: 1,
+    });
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      raw.steam_fee &&
+      raw.publisher_fee &&
+      typeof raw.steam_fee.fee_rate === 'number' &&
+      typeof raw.publisher_fee.fee_rate === 'number'
+    ) {
+      const result: SteamSsrFeeStructure = {
+        steamFeeRate: raw.steam_fee.fee_rate,
+        publisherFeeRate: raw.publisher_fee.fee_rate,
+      };
+      memoryFeeStructureCache.set(cacheKey, result);
+      return result;
+    }
+  } catch {
+    // Non-fatal: caller falls back to default wallet publisher fee rate
+  }
+  return null;
+}
+
+export interface RawSteamSsrUpdatePricePayload {
+  eResult?: number;
+  eUpdateResult?: number;
+  nPrice?: number;
+  bRequiresConfirmation?: boolean;
+  eConfirmationMethod?: number;
+  csecCooldown?: number;
+}
+
+export interface UpdateListingPriceParams {
+  listingid: string;
+  /** New per-unit seller receives price in minor currency units (cents) */
+  newSellerPricePerUnitCents: number;
+  /** Raw Steam listing currencyid (e.g. 2023, 2024, 2001) */
+  rawCurrencyId: number;
+  signal?: AbortSignal;
+  onRateLimit?: (waitMs: number, attempt: number) => void;
+}
+
+export interface UpdateListingPriceResponse {
+  ok: boolean;
+  requiresConfirmation: boolean;
+  confirmationMethod: 'mobile' | 'email' | 'none';
+  finalSellerPriceCents: number | null;
+  rateLimited: boolean;
+  cooldownSec: number;
+  message: string;
+}
+
+/**
+ * Pure interpreter for Steam 2026 SSR `UpdateSellListingPrice` response payload (verified from Cgz1jbTQ.js).
+ */
+export function interpretUpdateSellListingPriceResult(
+  payload: RawSteamSsrUpdatePricePayload | null | undefined,
+  requestedSellerPriceCents: number,
+): UpdateListingPriceResponse {
+  if (!payload || typeof payload !== 'object') {
+    return {
+      ok: false,
+      requiresConfirmation: false,
+      confirmationMethod: 'none',
+      finalSellerPriceCents: null,
+      rateLimited: false,
+      cooldownSec: 0,
+      message: 'Steam 返回空响应，改价失败',
+    };
+  }
+
+  const eResult = Number(payload.eResult ?? 0);
+  const eUpdateResult = Number(payload.eUpdateResult ?? 0);
+  const effectiveCode = eResult === 1 ? eUpdateResult : eResult;
+
+  if (effectiveCode === 84) {
+    const cooldownSec = Math.max(0, Math.floor(Number(payload.csecCooldown ?? 0)));
+    const cooldownMin = Math.max(1, Math.ceil(cooldownSec / 60));
+    return {
+      ok: false,
+      requiresConfirmation: false,
+      confirmationMethod: 'none',
+      finalSellerPriceCents: null,
+      rateLimited: true,
+      cooldownSec,
+      message: `改价触发 Steam 冷却限制 (EResult 84)，需等待约 ${cooldownMin} 分钟`,
+    };
+  }
+
+  if (effectiveCode !== 1) {
+    let reason = `Steam 拒绝改价请求 (EResult ${effectiveCode})`;
+    if (effectiveCode === 78) reason = '新价格超出 Steam 钱包限额 (EResult 78)';
+    else if (effectiveCode === 80) reason = '该挂单当前不可改价或已售出 (EResult 80)';
+    else if (effectiveCode === 11) reason = '该类型挂单不支持直接改价，请改用下架重挂 (EResult 11)';
+    else if (effectiveCode === 10 || effectiveCode === 40 || effectiveCode === 44) {
+      reason = `Steam 市场服务暂时繁忙 (EResult ${effectiveCode})，请稍后重试`;
+    }
+    return {
+      ok: false,
+      requiresConfirmation: false,
+      confirmationMethod: 'none',
+      finalSellerPriceCents: null,
+      rateLimited: false,
+      cooldownSec: 0,
+      message: reason,
+    };
+  }
+
+  const requiresConfirmation = Boolean(payload.bRequiresConfirmation);
+  const confirmationMethod: 'mobile' | 'email' | 'none' = !requiresConfirmation
+    ? 'none'
+    : payload.eConfirmationMethod === 2
+      ? 'mobile'
+      : 'email';
+
+  const finalSellerPriceCents =
+    typeof payload.nPrice === 'number' && Number.isFinite(payload.nPrice) && payload.nPrice > 0
+      ? Math.round(payload.nPrice)
+      : requestedSellerPriceCents;
+
+  return {
+    ok: true,
+    requiresConfirmation,
+    confirmationMethod,
+    finalSellerPriceCents,
+    rateLimited: false,
+    cooldownSec: 0,
+    message: requiresConfirmation
+      ? confirmationMethod === 'mobile'
+        ? '已提交改价，请前往 Steam 手机令牌确认'
+        : '已提交改价，请前往绑定邮箱确认'
+      : '已直接改价生效',
+  };
+}
+
+/**
+ * Updates the price of an active Steam Community Market sell listing in-place via Steam's official 2026 SSR
+ * `POST https://steamcommunity.com/market/actions` (`UpdateSellListingPrice`).
+ */
+export async function updateSellListingPrice(
+  params: UpdateListingPriceParams,
+): Promise<UpdateListingPriceResponse> {
+  const sellerPriceInt = Math.max(1, Math.floor(params.newSellerPricePerUnitCents));
+  const rawCurrency =
+    params.rawCurrencyId >= 2000 ? params.rawCurrencyId : params.rawCurrencyId + 2000;
+
+  try {
+    const data = await callMarketSsrMutationAction<RawSteamSsrUpdatePricePayload>(
+      'UpdateSellListingPrice',
+      [params.listingid, sellerPriceInt, rawCurrency],
+      {
+        signal: params.signal,
+        maxRetries: 2,
+        onRateLimit: params.onRateLimit,
+      },
+    );
+    return interpretUpdateSellListingPriceResult(data, sellerPriceInt);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    if (err instanceof SteamRateLimitError) {
+      return {
+        ok: false,
+        requiresConfirmation: false,
+        confirmationMethod: 'none',
+        finalSellerPriceCents: null,
+        rateLimited: true,
+        cooldownSec: 0,
+        message: err.message,
+      };
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      requiresConfirmation: false,
+      confirmationMethod: 'none',
+      finalSellerPriceCents: null,
+      rateLimited: /429|rate limit|too many requests|频繁|速率/i.test(msg),
+      message: msg,
+      cooldownSec: 0,
+    };
+  }
+}
+
+/**
+ * Discards an unconfirmed pending price decrease on a listing via official
+ * `POST https://steamcommunity.com/market/actions` (`DiscardSellListingPriceChange`).
+ */
+export async function discardSellListingPriceChange(params: {
+  listingid: string;
+  signal?: AbortSignal;
+}): Promise<{ ok: boolean; message: string }> {
+  try {
+    const eResult = await callMarketSsrMutationAction<number>(
+      'DiscardSellListingPriceChange',
+      [params.listingid],
+      { signal: params.signal, maxRetries: 1 },
+    );
+    if (eResult === 1) {
+      return { ok: true, message: '已撤销待确认的改价请求' };
+    }
+    return { ok: false, message: `撤销待确认改价失败 (EResult ${eResult})` };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Groups identical market listings by `(appid, status, marketHashName)` so users can select
+ * a quantity (1..N) to batch reprice or batch delist, just like inventory stacking.
+ * Inside each group, listings are sorted highest buyer price first, then oldest first,
+ * so partial selection naturally prioritizes the most overpriced / oldest listings.
+ */
+export function groupMarketListings(
+  listings: MarketListingItem[],
+  previousGroups?: MarketListingGroup[],
+): MarketListingGroup[] {
+  const prevByKey = new Map<string, MarketListingGroup>();
+  if (previousGroups) {
+    for (const g of previousGroups) {
+      prevByKey.set(g.groupKey, g);
+    }
+  }
+
+  const map = new Map<string, MarketListingItem[]>();
+  for (const item of listings) {
+    const key = `${item.appid}:${item.status}:${item.marketHashName}`;
+    const arr = map.get(key);
+    if (arr) {
+      arr.push(item);
+    } else {
+      map.set(key, [item]);
+    }
+  }
+
+  const groups: MarketListingGroup[] = [];
+  for (const [groupKey, items] of map.entries()) {
+    items.sort((a, b) => {
+      const bpDiff = (b.buyerPerUnitCents ?? b.buyerPaysCents) - (a.buyerPerUnitCents ?? a.buyerPaysCents);
+      if (bpDiff !== 0) return bpDiff;
+      return a.timeCreated - b.timeCreated;
+    });
+
+    const first = items[0];
+    const prev = prevByKey.get(groupKey);
+    const maxQty = items.length;
+    const prevQty = prev ? prev.quantityToProcess : maxQty;
+    const quantityToProcess = Math.max(1, Math.min(maxQty, prevQty));
+
+    groups.push({
+      groupKey,
+      appid: first.appid,
+      appName: first.appName,
+      status: first.status,
+      canReprice: first.status === 'active' && items.some((x) => x.canReprice !== false),
+      marketHashName: first.marketHashName,
+      displayName: first.displayName,
+      typeText: first.typeText,
+      iconUrl: first.iconUrl,
+      nameColor: first.nameColor,
+      items,
+      selected: prev ? prev.selected : false,
+      quantityToProcess,
+      expanded: prev ? prev.expanded : false,
+      manualNewBuyerCents: prev ? prev.manualNewBuyerCents : null,
+    });
+  }
+
+  return groups;
 }

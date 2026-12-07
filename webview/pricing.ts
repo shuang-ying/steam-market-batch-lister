@@ -3,6 +3,7 @@ import type {
   CustomPriceMode,
   MarketPriceQuote,
   PricingStrategy,
+  RepriceStrategy,
   SellOrderLevel,
   UndercutAnalysis,
   WalletFeeConfig,
@@ -262,6 +263,32 @@ export function parseSellOrderGraph(rawGraph: unknown, maxLevels = 8): SellOrder
       cumulativeQty: cumQty,
     });
     prevCum = cumQty;
+  }
+
+  return levels;
+}
+
+/**
+ * Parses Steam 2026 SSR `/market/orderbook?q=Load` compact arrays `[priceCents0, qty0, priceCents1, qty1, ...]`
+ * (where quantities are already exact per-tier counts, not cumulative) into `SellOrderLevel[]`.
+ */
+export function parseCompactOrderBook(compactArr: unknown, maxLevels = 10): SellOrderLevel[] {
+  if (!Array.isArray(compactArr) || compactArr.length < 2) return [];
+  const levels: SellOrderLevel[] = [];
+  let runningCum = 0;
+
+  for (let i = 0; i + 1 < compactArr.length && levels.length < maxLevels; i += 2) {
+    const priceCents = Math.round(Number(compactArr[i]));
+    const tierQty = Math.floor(Number(compactArr[i + 1]));
+    if (!Number.isFinite(priceCents) || priceCents <= 0 || !Number.isFinite(tierQty) || tierQty <= 0) {
+      continue;
+    }
+    runningCum += tierQty;
+    levels.push({
+      priceCents,
+      tierQty,
+      cumulativeQty: runningCum,
+    });
   }
 
   return levels;
@@ -697,5 +724,145 @@ export function getStrategyLabel(strategy: PricingStrategy, customOptions?: Cust
       return '最高求购 (秒出)';
     case 'custom':
       return customOptions ? `自定义价格 (${getCustomModeLabel(customOptions.mode)})` : '自定义价格';
+  }
+}
+
+export interface RepriceStrategyOptions {
+  /** Signed buyer-price offset in minor units for `offset_current` (e.g. -10 = -0.10) */
+  offsetCents: number;
+  /** Percentage of current buyer price for `percent_current` (e.g. 95 = 95%) */
+  percent: number;
+  /** Fixed price in minor units for `fixed_buyer` / `fixed_seller` */
+  fixedPriceCents: number;
+  /** Force rounding seller payout to whole currency units */
+  roundToWholeUnits?: boolean;
+}
+
+/**
+ * Computes the target per-unit listing price for batch repricing an active market listing.
+ * Returns null if required inputs (e.g. currentLowestCents) are missing.
+ */
+export function resolveListingRepricePrice(
+  strategy: RepriceStrategy,
+  params: {
+    currentBuyerPerUnitCents: number;
+    currentLowestCents: number | null;
+    manualNewBuyerCents?: number | null;
+    publisherFeePercent: number;
+  },
+  wallet: WalletFeeConfig,
+  options: RepriceStrategyOptions,
+): CalculatedListingPrice | null {
+  const forceWhole = Boolean(options.roundToWholeUnits);
+  const step = getUnitStep(wallet, forceWhole);
+  const minBuyer = getMinimumBuyerPriceCents(params.publisherFeePercent, wallet, forceWhole);
+
+  if (
+    params.manualNewBuyerCents !== undefined &&
+    params.manualNewBuyerCents !== null &&
+    Number.isFinite(params.manualNewBuyerCents) &&
+    params.manualNewBuyerCents > 0
+  ) {
+    return calculateSellerReceivesFromBuyerPays(
+      Math.max(minBuyer, Math.floor(params.manualNewBuyerCents)),
+      params.publisherFeePercent,
+      wallet,
+      forceWhole,
+    );
+  }
+
+  switch (strategy) {
+    case 'lowest_sell': {
+      if (params.currentLowestCents === null || params.currentLowestCents <= 0) return null;
+      return calculateSellerReceivesFromBuyerPays(
+        Math.max(minBuyer, Math.floor(params.currentLowestCents)),
+        params.publisherFeePercent,
+        wallet,
+        forceWhole,
+      );
+    }
+    case 'lowest_sell_minus_1': {
+      if (params.currentLowestCents === null || params.currentLowestCents <= 0) return null;
+      const target = Math.max(minBuyer, Math.floor(params.currentLowestCents) - step);
+      return calculateSellerReceivesFromBuyerPays(
+        target,
+        params.publisherFeePercent,
+        wallet,
+        forceWhole,
+      );
+    }
+    case 'offset_current': {
+      if (params.currentBuyerPerUnitCents <= 0 || !Number.isFinite(options.offsetCents)) {
+        return null;
+      }
+      const target = Math.max(
+        minBuyer,
+        Math.round(params.currentBuyerPerUnitCents + options.offsetCents),
+      );
+      return calculateSellerReceivesFromBuyerPays(
+        target,
+        params.publisherFeePercent,
+        wallet,
+        forceWhole,
+      );
+    }
+    case 'percent_current': {
+      if (
+        params.currentBuyerPerUnitCents <= 0 ||
+        !Number.isFinite(options.percent) ||
+        options.percent <= 0
+      ) {
+        return null;
+      }
+      const target = Math.max(
+        minBuyer,
+        Math.round((params.currentBuyerPerUnitCents * options.percent) / 100),
+      );
+      return calculateSellerReceivesFromBuyerPays(
+        target,
+        params.publisherFeePercent,
+        wallet,
+        forceWhole,
+      );
+    }
+    case 'fixed_buyer': {
+      if (!Number.isFinite(options.fixedPriceCents) || options.fixedPriceCents <= 0) {
+        return null;
+      }
+      return calculateSellerReceivesFromBuyerPays(
+        Math.max(minBuyer, Math.floor(options.fixedPriceCents)),
+        params.publisherFeePercent,
+        wallet,
+        forceWhole,
+      );
+    }
+    case 'fixed_seller': {
+      if (!Number.isFinite(options.fixedPriceCents) || options.fixedPriceCents <= 0) {
+        return null;
+      }
+      return calculateBuyerPaysFromSellerReceives(
+        Math.max(step, Math.floor(options.fixedPriceCents)),
+        params.publisherFeePercent,
+        wallet,
+        forceWhole,
+      );
+    }
+  }
+}
+
+export function getRepriceStrategyLabel(strategy: RepriceStrategy): string {
+  switch (strategy) {
+    case 'lowest_sell_minus_1':
+      return '现最低卖价 -0.01';
+    case 'lowest_sell':
+      return '跟随现最低卖价';
+    case 'offset_current':
+      return '按原价加减金额';
+    case 'percent_current':
+      return '按原价百分比';
+    case 'fixed_buyer':
+      return '统一固定标价';
+    case 'fixed_seller':
+      return '统一固定实收';
   }
 }

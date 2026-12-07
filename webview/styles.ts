@@ -772,4 +772,151 @@ export const PLUGIN_STYLES = `
   background: #171a21;
   border-top: 1px solid #2e475d;
 }
+
+/* ===== Expandable Orderbook Depth Drawer (Batch Lister) ===== */
+.smbl-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 3px;
+  border: 1px solid #2f4961;
+  background: #19293a;
+  color: #93c5fd;
+  font-size: 10px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, border-color 0.12s;
+}
+.smbl-expand-btn:hover {
+  background: #233b52;
+  border-color: #66c0f4;
+  color: #ffffff;
+}
+.smbl-expand-btn.smbl-expanded {
+  background: #285175;
+  border-color: #66c0f4;
+  color: #ffffff;
+}
+
+.smbl-depth-drawer-row td {
+  padding: 0 !important;
+  background: #101923 !important;
+  border-bottom: 1px solid #294158;
+}
+.smbl-depth-drawer {
+  padding: 10px 14px 12px 42px;
+  background: linear-gradient(180deg, #13202e 0%, #0f1924 100%);
+  border-top: 1px dashed #28425a;
+}
+.smbl-depth-drawer-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: #b7cde0;
+}
+.smbl-orderbook-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  max-width: 560px;
+}
+.smbl-ob-col {
+  background: #142231;
+  border: 1px solid #253b50;
+  border-radius: 4px;
+  padding: 6px 10px 8px;
+}
+.smbl-ob-title {
+  text-align: center;
+  font-size: 13px;
+  font-weight: 700;
+  color: #a4d007;
+  margin-bottom: 5px;
+  letter-spacing: 1px;
+}
+.smbl-ob-title.smbl-ob-buy {
+  color: #86efac;
+}
+.smbl-ob-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.smbl-ob-table th {
+  position: static;
+  background: transparent;
+  border-bottom: 1px solid #263d54;
+  color: #8fb4d4;
+  font-size: 11px;
+  padding: 3px 6px;
+}
+.smbl-ob-table td {
+  padding: 3px 6px;
+  border-bottom: 1px solid rgba(38, 61, 84, 0.45);
+  color: #dbe8f4;
+}
+.smbl-ob-table tr.smbl-ob-clickable {
+  cursor: pointer;
+}
+.smbl-ob-table tr.smbl-ob-clickable:hover td {
+  background: rgba(102, 192, 244, 0.16);
+  color: #ffffff;
+}
+.smbl-ob-table tr.smbl-ob-bait td {
+  background: rgba(251, 191, 36, 0.12);
+  color: #fde68a;
+}
+.smbl-ob-table tr.smbl-ob-anchor td {
+  background: rgba(134, 239, 172, 0.12);
+  color: #86efac;
+  font-weight: 700;
+}
+.smbl-ob-quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+}
+.smbl-quick-price-btn {
+  padding: 4px 10px;
+  border-radius: 3px;
+  border: 1px solid #75b022;
+  background: linear-gradient(135deg, #6fa720 0%, #588a1b 100%);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.smbl-quick-price-btn:hover {
+  filter: brightness(1.12);
+}
+.smbl-quick-price-btn.smbl-qp-anchor {
+  border-color: #38bdf8;
+  background: linear-gradient(135deg, #1d5d82 0%, #154563 100%);
+}
+
+/* ===== Grouped Market Listing Sub-Rows (Batch Reprice / Delist) ===== */
+.smbl-sub-row td {
+  background: #121d29 !important;
+  font-size: 11.5px;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid #1d2f41;
+}
+.smbl-sub-row.smbl-sub-included td:first-child {
+  box-shadow: inset 3px 0 0 #66c0f4;
+}
+.smbl-sub-row.smbl-sub-excluded {
+  opacity: 0.6;
+}
 `;

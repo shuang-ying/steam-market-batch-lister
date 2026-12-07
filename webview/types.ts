@@ -157,6 +157,8 @@ export interface MarketPriceQuote {
   medianCents: number | null;
   /** Top sell orderbook tiers extracted from itemordershistogram sell_order_graph */
   sellOrderLevels?: SellOrderLevel[];
+  /** Top buy orderbook tiers extracted from itemordershistogram buy_order_graph */
+  buyOrderLevels?: SellOrderLevel[];
   volume?: string;
   source: 'histogram' | 'overview' | 'hybrid';
   fetchedAt: number;
@@ -243,9 +245,23 @@ export interface SupportedGameTab {
 
 export type MarketListingStatus = 'active' | 'to_confirm' | 'on_hold';
 
+export type RepriceStrategy =
+  | 'lowest_sell_minus_1'
+  | 'lowest_sell'
+  | 'offset_current'
+  | 'percent_current'
+  | 'fixed_buyer'
+  | 'fixed_seller';
+
 export interface MarketListingItem {
   listingid: string;
   status: MarketListingStatus;
+  /** Raw Steam listing.status numeric code (1 or 2 = eligible for in-place reprice; 17 = pending confirmation) */
+  rawStatus?: number;
+  /** Whether Steam supports in-place UpdateSellListingPrice for this listing */
+  canReprice?: boolean;
+  /** Whether this listing currently has an unconfirmed pending price change */
+  hasPendingPriceChange?: boolean;
   appid: number;
   appName: string;
   contextid: string;
@@ -256,20 +272,53 @@ export interface MarketListingItem {
   typeText: string;
   iconUrl: string;
   nameColor: string;
-  /** Seller receives in minor currency units (cents) */
+  /** Seller receives total in minor currency units (cents) */
   sellerReceivesCents: number;
+  /** Per-unit seller receives price in minor currency units (passed to UpdateSellListingPrice) */
+  sellerPerUnitCents?: number;
   /** Total fee in minor currency units (cents) */
   feeCents: number;
   /** Buyer pays = sellerReceivesCents + feeCents */
   buyerPaysCents: number;
+  /** Per-unit buyer pays price in minor currency units */
+  buyerPerUnitCents?: number;
+  /** Inferred publisher fee rate (e.g. 0.10 for CS2, 0.05/0.10) */
+  publisherFeePercent?: number;
   /** Decoded Steam currency ID (e.g. 23 = CNY, 24 = INR, 1 = USD) if provided by Steam */
   currencyId?: number;
+  /** Raw Steam listing currencyid (e.g. 2023, 2024, 2001) required by UpdateSellListingPrice */
+  rawCurrencyId?: number;
   /** Unix timestamp in seconds when listed (0 if unknown) */
   timeCreated: number;
   /** Selection state in UI */
   selected: boolean;
-  /** Optional current market quote for overpriced comparison */
+  /** Optional current market quote for overpriced comparison & reprice */
   currentLowestCents: number | null;
+  /** Optional per-row manual override for new buyer-pays price (per unit, minor units) */
+  manualNewBuyerCents?: number | null;
+}
+
+export interface MarketListingGroup {
+  groupKey: string;
+  appid: number;
+  appName: string;
+  status: MarketListingStatus;
+  canReprice: boolean;
+  marketHashName: string;
+  displayName: string;
+  typeText: string;
+  iconUrl: string;
+  nameColor: string;
+  /** All individual listings in this group, sorted highest buyer price first, then oldest first */
+  items: MarketListingItem[];
+  /** Selection state for batch reprice / batch delist */
+  selected: boolean;
+  /** Number of listings in this group to operate on (1..items.length) */
+  quantityToProcess: number;
+  /** Whether the sub-rows of individual listings are expanded */
+  expanded: boolean;
+  /** Optional group-level manual override for new buyer-pays price (per unit, minor units) */
+  manualNewBuyerCents: number | null;
 }
 
 export const FEATURED_GAMES: SupportedGameTab[] = [
