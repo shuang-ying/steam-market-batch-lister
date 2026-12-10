@@ -33,6 +33,8 @@ export interface CurrencyMetaEntry {
   zeroDecimal?: boolean;
   /** Mirrors Steam global.js g_rgCurrencyData.bWholeUnitsOnly */
   steamWholeUnitsOnly?: boolean;
+  /** Fallback Steam wallet_market_minimum (minor units) when page wallet_info omits it (e.g. INR = 100 = ₹1.00) */
+  defaultFeeMinimum?: number;
 }
 
 export const CURRENCY_META: Record<number, CurrencyMetaEntry> = {
@@ -59,7 +61,7 @@ export const CURRENCY_META: Record<number, CurrencyMetaEntry> = {
   21: { code: 'AUD', symbol: 'A$ ', prefix: true },
   22: { code: 'NZD', symbol: 'NZ$ ', prefix: true },
   23: { code: 'CNY', symbol: '¥ ', prefix: true },
-  24: { code: 'INR', symbol: '₹ ', prefix: true, steamWholeUnitsOnly: true },
+  24: { code: 'INR', symbol: '₹ ', prefix: true, steamWholeUnitsOnly: true, defaultFeeMinimum: 100 },
   25: { code: 'CLP', symbol: 'CLP$ ', prefix: true, zeroDecimal: true, steamWholeUnitsOnly: true },
   26: { code: 'PEN', symbol: 'S/.', prefix: true },
   27: { code: 'COP', symbol: 'COL$ ', prefix: true, zeroDecimal: true, steamWholeUnitsOnly: true },
@@ -97,7 +99,10 @@ export function createWalletFeeConfig(rawWallet?: Record<string, unknown> | null
   const publisherFeePercentDefault = parseFloat(
     String(rawWallet?.wallet_publisher_fee_percent_default ?? '0.10'),
   );
-  const feeMinimum = Math.max(1, parseInt(String(rawWallet?.wallet_fee_minimum ?? '1'), 10) || 1);
+  const defaultMin = meta.defaultFeeMinimum ?? (meta.zeroDecimal ? 100 : 1);
+  const rawFeeMin = rawWallet?.wallet_market_minimum ?? rawWallet?.wallet_fee_minimum;
+  const parsedFeeMin = rawFeeMin !== undefined && rawFeeMin !== null ? parseInt(String(rawFeeMin), 10) : NaN;
+  const feeMinimum = Math.max(1, Number.isFinite(parsedFeeMin) && parsedFeeMin > 0 ? parsedFeeMin : defaultMin);
   const feeBase = Math.max(0, parseInt(String(rawWallet?.wallet_fee_base ?? '0'), 10) || 0);
 
   return {
@@ -134,7 +139,8 @@ export function calculateBuyerPaysFromSellerReceives(
   forceWholeUnits?: boolean,
 ): CalculatedListingPrice {
   const step = getUnitStep(wallet, forceWholeUnits);
-  const received = Math.max(step, Math.floor(sellerReceivesCents / step) * step);
+  const minReceived = Math.max(step, wallet.feeMinimum);
+  const received = Math.max(minReceived, Math.floor(sellerReceivesCents / step) * step);
   const steamFee = Math.floor(
     Math.max(received * wallet.steamFeePercent, wallet.feeMinimum) + wallet.feeBase,
   );
@@ -161,7 +167,8 @@ export function getMinimumBuyerPriceCents(
   forceWholeUnits?: boolean,
 ): number {
   const step = getUnitStep(wallet, forceWholeUnits);
-  return calculateBuyerPaysFromSellerReceives(step, publisherFeePercent, wallet, forceWholeUnits)
+  const minReceived = Math.max(step, wallet.feeMinimum);
+  return calculateBuyerPaysFromSellerReceives(minReceived, publisherFeePercent, wallet, forceWholeUnits)
     .buyerPaysCents;
 }
 
@@ -169,7 +176,7 @@ export function getMinimumBuyerPriceCents(
  * Inverse Steam Market fee calculation:
  * Given desired buyerPaysCents, computes the maximum valid sellerReceivesCents (snapped to
  * currency unitStep) such that actualBuyerPays <= desiredBuyerPaysCents.
- * Matches Steam's economy.js CalculateFeeAmount behavior including fee-gap & whole-unit handling.
+ * Matches Steam's economy.js / 2026 SSR Pe() behavior including wallet_market_minimum & whole-unit handling.
  */
 export function calculateSellerReceivesFromBuyerPays(
   desiredBuyerPaysCents: number,
@@ -178,8 +185,9 @@ export function calculateSellerReceivesFromBuyerPays(
   forceWholeUnits?: boolean,
 ): CalculatedListingPrice {
   const step = getUnitStep(wallet, forceWholeUnits);
+  const minReceived = Math.max(step, wallet.feeMinimum);
   const minCalc = calculateBuyerPaysFromSellerReceives(
-    step,
+    minReceived,
     publisherFeePercent,
     wallet,
     forceWholeUnits,
@@ -191,11 +199,11 @@ export function calculateSellerReceivesFromBuyerPays(
   }
 
   const totalRate = wallet.steamFeePercent + (publisherFeePercent > 0 ? publisherFeePercent : 0);
-  const rawEstimated = Math.max(
-    step,
-    Math.floor((target - wallet.feeBase) / (1 + totalRate)),
-  );
-  let estimated = Math.max(step, Math.floor(rawEstimated / step) * step);
+  const minFeeCount = publisherFeePercent > 0 ? 2 : 1;
+  const maxByMinFees = target - minFeeCount * wallet.feeMinimum - wallet.feeBase;
+  const byRate = Math.floor((target - wallet.feeBase) / (1 + totalRate));
+  const rawEstimated = Math.max(minReceived, Math.min(byRate, maxByMinFees));
+  let estimated = Math.max(minReceived, Math.floor(rawEstimated / step) * step);
 
   let current = calculateBuyerPaysFromSellerReceives(
     estimated,
@@ -206,8 +214,8 @@ export function calculateSellerReceivesFromBuyerPays(
 
   // Step down if we overshot target
   let guard = 0;
-  while (current.buyerPaysCents > target && estimated > step && guard < 200) {
-    estimated = Math.max(step, estimated - step);
+  while (current.buyerPaysCents > target && estimated > minReceived && guard < 200) {
+    estimated = Math.max(minReceived, estimated - step);
     current = calculateBuyerPaysFromSellerReceives(
       estimated,
       publisherFeePercent,

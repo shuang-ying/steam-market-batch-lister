@@ -90,6 +90,7 @@ function getStatusLabel(status: MarketListingStatus): string {
 export class BatchDelistUI {
   private settings: PluginSettings | null = null;
   private wallet: WalletFeeConfig = createWalletFeeConfig(null);
+  private billingWalletRaw: Record<string, unknown> | null = null;
   private fxRate: ExchangeRateInfo | null = null;
   private listings: MarketListingItem[] = [];
   private groups: MarketListingGroup[] = [];
@@ -801,18 +802,20 @@ export class BatchDelistUI {
   }
 
   private async resolveWalletAndFx(): Promise<void> {
-    if (!this.wallet.walletDetected) {
-      const billing = await fetchMarketUserBillingInfo();
-      const wi = billing?.wallet_info;
-      const currency = wi?.wallet_currency ?? wi?.currency;
+    const billing = await fetchMarketUserBillingInfo();
+    const wi = billing?.wallet_info;
+    if (wi && typeof wi === 'object') {
+      this.billingWalletRaw = wi as Record<string, unknown>;
+      const currency =
+        wi.wallet_currency ??
+        wi.currency ??
+        (this.wallet.walletDetected ? this.wallet.currency : undefined) ??
+        this.listings.find((x) => x.currencyId && x.currencyId > 0)?.currencyId;
       if (currency && currency > 0) {
         this.wallet = createWalletFeeConfig({
+          ...wi,
           wallet_currency: currency,
-          wallet_country: wi?.wallet_country || wi?.country || this.wallet.country,
-          wallet_fee_percent: wi?.wallet_fee_percent,
-          wallet_publisher_fee_percent_default: wi?.wallet_publisher_fee_percent_default,
-          wallet_fee_minimum: wi?.wallet_fee_minimum,
-          wallet_fee_base: wi?.wallet_fee_base,
+          wallet_country: wi.wallet_country || wi.country || this.wallet.country,
         });
         this.renderWalletAndFx();
         this.renderTable();
@@ -993,8 +996,12 @@ export class BatchDelistUI {
         const detectedCurrency = list.find((x) => x.currencyId && x.currencyId > 0)?.currencyId;
         if (detectedCurrency) {
           this.wallet = createWalletFeeConfig({
+            ...(this.billingWalletRaw || {}),
             wallet_currency: detectedCurrency,
-            wallet_country: this.wallet.country,
+            wallet_country:
+              (typeof this.billingWalletRaw?.wallet_country === 'string' &&
+                this.billingWalletRaw.wallet_country) ||
+              this.wallet.country,
           });
           this.renderWalletAndFx();
           void this.loadFxRate();

@@ -756,6 +756,8 @@ export interface SteamSsrBillingInfoResponse {
     wallet_fee_percent?: string | number;
     wallet_publisher_fee_percent_default?: string | number;
     wallet_fee_minimum?: string | number;
+    wallet_market_minimum?: string | number;
+    wallet_currency_increment?: string | number;
     wallet_fee_base?: string | number;
     currency?: number;
     country?: string;
@@ -809,9 +811,16 @@ export interface RawSteamSsrActiveListing {
 
 export interface RawSteamSsrQueryMyListingsResponse {
   eResult?: number;
+  /** Steam 2026-12-10+ paginated response field */
+  rgItems?: RawSteamSsrActiveListing[];
+  /** Legacy Steam 2026-12-06 response field */
   rgListings?: RawSteamSsrActiveListing[];
-  bMore?: boolean;
+  /** Steam 2026-12-10+ total count field */
+  cTotal?: number;
+  /** Legacy Steam 2026-12-06 total count field */
   cTotalListings?: number;
+  /** Legacy Steam 2026-12-06 pagination flag (omitted in 2026-12-10+ paginated schema) */
+  bMore?: boolean;
 }
 
 export function decodeSteamListingCurrencyId(raw: number | string | undefined): number | undefined {
@@ -833,6 +842,7 @@ function parseSafeInt(v: number | string | undefined | null): number {
 export function parseSsrMyListingsResponse(
   data: RawSteamSsrQueryMyListingsResponse | null | undefined,
   categoryStatus: MarketListingStatus,
+  pageStart = 0,
 ): {
   eResult: number;
   items: MarketListingItem[];
@@ -844,7 +854,11 @@ export function parseSsrMyListingsResponse(
   }
 
   const eResult = Number(data.eResult ?? 0);
-  const rawList = Array.isArray(data.rgListings) ? data.rgListings : [];
+  const rawList = Array.isArray(data.rgItems)
+    ? data.rgItems
+    : Array.isArray(data.rgListings)
+      ? data.rgListings
+      : [];
   const items: MarketListingItem[] = [];
 
   for (const entry of rawList) {
@@ -976,11 +990,21 @@ export function parseSsrMyListingsResponse(
     });
   }
 
+  const rawTotal = Number(data.cTotal ?? data.cTotalListings ?? 0);
+  const totalListings = Math.max(
+    items.length,
+    Number.isFinite(rawTotal) ? Math.floor(rawTotal) : 0,
+  );
+  const hasMore =
+    typeof data.bMore === 'boolean'
+      ? data.bMore
+      : items.length > 0 && pageStart + items.length < totalListings;
+
   return {
     eResult,
     items,
-    hasMore: Boolean(data.bMore),
-    totalListings: Math.max(items.length, Math.floor(Number(data.cTotalListings ?? 0))),
+    hasMore,
+    totalListings,
   };
 }
 
@@ -1369,7 +1393,7 @@ async function fetchSsrListingCategory(
       },
     );
 
-    const parsed = parseSsrMyListingsResponse(raw, status);
+    const parsed = parseSsrMyListingsResponse(raw, status, start);
     if (parsed.eResult !== 1) {
       throw new Error(`Steam QueryMyListings(${category}) 返回错误码 EResult=${parsed.eResult}`);
     }
@@ -1392,7 +1416,7 @@ async function fetchSsrListingCategory(
     }
 
     start += count;
-    count = 25;
+    count = 50;
     await sleepWithAbort(280, options?.signal);
   }
 

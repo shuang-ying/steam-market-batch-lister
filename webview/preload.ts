@@ -6,7 +6,7 @@ const INVENTORY_URL_PATTERN =
   /^https?:\/\/steamcommunity\.com\/(id\/[^/]+|profiles\/\d+)\/inventory\/?(?:[?#].*)?$/i;
 
 const MARKET_HOME_URL_PATTERN =
-  /^https?:\/\/steamcommunity\.com\/market(?:\/(?:activelistings|mylistings|buyorders|history))?\/?(?:[?#].*)?$/i;
+  /^https?:\/\/steamcommunity\.com\/market(?:\/(?:home|activelistings|mylistings|buyorders|history))?\/?(?:[?#].*)?$/i;
 
 function isInventoryPage(): boolean {
   return INVENTORY_URL_PATTERN.test(window.location.href);

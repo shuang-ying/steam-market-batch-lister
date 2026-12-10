@@ -4,6 +4,17 @@
 
 ---
 
+## [v1.5.1] - 2026-12-10
+
+### 🐛 问题修复
+- **适配 Steam 2026-12-10 新版市场分页接口变更（修复看不到挂单的问题）**：
+  - Steam 将 `QueryMyListings` 返回字段由 `rgListings` / `cTotalListings` / `bMore` 调整为分页字段 `rgItems` / `cTotal`，现已同时兼容新旧两种返回结构并按 `start + count < cTotal`（每页 50 条）自动翻页拉齐全部挂单。
+  - 市场页面入口新增匹配新路由 `https://steamcommunity.com/market/home`。
+- **修复低价区（如印度卢比 INR）最低手续费计算精度**：
+  - 接入 Steam 2026 `QueryUserBillingInfo` 返回的 `wallet_market_minimum`（例如 INR 区域单笔 Steam/游戏最低手续费各 `₹1.00`，合计最低 `₹2.00`），修正低价物品反算卖家实收价与目标新标价的计算，确保与 Steam 服务端及手机令牌确认金额完全一致。
+
+---
+
 ## [v1.5.0] - 2026-12-07
 
 ### ✨ 新增功能

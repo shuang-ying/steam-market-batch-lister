@@ -875,6 +875,70 @@ test('parseSsrMyListingsResponse parses Steam 2026 SSR QueryMyListings payload w
   assert.equal(second.sellerReceivesCents, 100);
   assert.equal(second.buyerPaysCents, 115);
   assert.equal(second.currentLowestCents, null);
+
+  // Steam 2026-12-10+ paginated QueryMyListings schema (`rgItems` + `cTotal`, without `bMore`)
+  const dec10Page1 = parseSsrMyListingsResponse(
+    {
+      eResult: 1,
+      cTotal: 60,
+      rgItems: [
+        {
+          listing: {
+            listingid: '7990000001',
+            time_created: 1796900000,
+            currencyid: '2023',
+            price: '100',
+            steam_fee: '5',
+            publisher_fee: '10',
+            status: 1,
+          },
+          description: {
+            appid: 730,
+            market_hash_name: 'Revolution Case',
+            market_name: '变革武器箱',
+          },
+          market_low: 112,
+          recent_price_currency: 23,
+        },
+      ],
+    },
+    'active',
+    0,
+  );
+  assert.equal(dec10Page1.eResult, 1);
+  assert.equal(dec10Page1.totalListings, 60);
+  assert.equal(dec10Page1.hasMore, true);
+  assert.equal(dec10Page1.items.length, 1);
+  assert.equal(dec10Page1.items[0].listingid, '7990000001');
+  assert.equal(dec10Page1.items[0].currentLowestCents, 112);
+
+  const dec10LastPage = parseSsrMyListingsResponse(
+    {
+      eResult: 1,
+      cTotal: 51,
+      rgItems: [
+        {
+          listing: {
+            listingid: '7990000051',
+            time_created: 1796900051,
+            currencyid: '2023',
+            price: '100',
+            steam_fee: '5',
+            publisher_fee: '10',
+            status: 1,
+          },
+          description: {
+            appid: 730,
+            market_hash_name: 'Revolution Case',
+            market_name: '变革武器箱',
+          },
+        },
+      ],
+    },
+    'active',
+    50,
+  );
+  assert.equal(dec10LastPage.hasMore, false);
 });
 
 test('Batch reprice calculator and Steam 2026 UpdateSellListingPrice response interpreter', () => {
@@ -1053,4 +1117,23 @@ test('groupMarketListings stacks identical listings highest-price-first and pres
   assert.equal(ob.buyOrderLevels[0].priceCents, 82);
   assert.equal(ob.buyOrderLevels[0].tierQty, 27);
   assert.equal(ob.buyOrderLevels[2].cumulativeQty, 39);
+
+  // INR wallet_market_minimum = 100 (₹1.00 each for Steam fee & publisher fee => ₹2.00 minimum total fee)
+  const inrMinWallet = createWalletFeeConfig({
+    wallet_currency: 24,
+    wallet_country: 'IN',
+    wallet_market_minimum: '100',
+  });
+  assert.equal(inrMinWallet.feeMinimum, 100);
+  // Buyer ₹4.46 => seller ₹2.46 + Steam ₹1.00 + CS2 ₹1.00
+  const inr446 = calculateSellerReceivesFromBuyerPays(446, 0.1, inrMinWallet, false);
+  assert.equal(inr446.buyerPaysCents, 446);
+  assert.equal(inr446.sellerReceivesCents, 246);
+  assert.equal(inr446.steamFeeCents, 100);
+  assert.equal(inr446.publisherFeeCents, 100);
+  // Buyer ₹3.00 (floor) => seller ₹1.00 + Steam ₹1.00 + CS2 ₹1.00
+  const inr300 = calculateSellerReceivesFromBuyerPays(300, 0.1, inrMinWallet, false);
+  assert.equal(inr300.buyerPaysCents, 300);
+  assert.equal(inr300.sellerReceivesCents, 100);
+  assert.equal(inr300.totalFeeCents, 200);
 });
