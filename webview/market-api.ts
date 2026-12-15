@@ -1561,6 +1561,7 @@ export async function fetchAllMyMarketListings(options?: {
         const res = await fetchSsrListingCategory(extra.category, extra.status, {
           signal: options?.signal,
           onRateLimit: options?.onRateLimit,
+          onDebug: options?.onDebug,
         });
         for (const item of res.items) {
           if (!seenIds.has(item.listingid)) {

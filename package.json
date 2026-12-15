@@ -16,6 +16,7 @@
     "build:install": "npm run build && powershell -ExecutionPolicy Bypass -File scripts/install-millennium.ps1",
     "test": "node scripts/run-tests.mjs",
     "typecheck": "tsc --noEmit",
+    "check:version": "node scripts/check-version-sync.mjs",
     "build:userscript": "node scripts/build-userscript.mjs"
   },
   "devDependencies": {

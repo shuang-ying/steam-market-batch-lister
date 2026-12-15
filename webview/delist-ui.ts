@@ -514,10 +514,13 @@ export class BatchDelistUI {
       let hitItems = 0;
 
       for (const g of visible) {
-        const lowest = g.items.find((x) => x.currentLowestCents !== null)?.currentLowestCents ?? null;
-        if (lowest !== null) {
+        const ref = this.getGroupMarketReference(g.items, g.manualNewBuyerCents);
+        const compareLowest = ref.effectiveLowestCents;
+        if (compareLowest !== null) {
           pricedGroups += 1;
-          const overpricedCount = g.items.filter((x) => this.getItemBuyerPerUnit(x) > lowest).length;
+          const overpricedCount = g.items.filter(
+            (x) => this.getItemBuyerPerUnit(x) > compareLowest,
+          ).length;
           if (overpricedCount > 0) {
             g.selected = true;
             g.quantityToProcess = overpricedCount;
@@ -536,7 +539,7 @@ export class BatchDelistUI {
       } else {
         this.addLog(
           'info',
-          `已选中 ${hitGroups} 种物品共 ${hitItems} 件高于当前市场最低卖价的滞销挂单（每组数量已自动精确对齐为滞销件数）`,
+          `已选中 ${hitGroups} 种物品共 ${hitItems} 件高于参考市场最低卖价的滞销挂单（每组数量已自动精确对齐为滞销件数${this.settings?.antiUndercutSkip ? '，已按防压价主力档比对' : ''}）`,
         );
       }
       this.renderTable();
@@ -892,6 +895,36 @@ export class BatchDelistUI {
       return item.publisherFeePercent;
     }
     return this.wallet.publisherFeePercentDefault;
+  }
+
+  private getGroupMarketReference(
+    items: MarketListingItem[],
+    groupManualNewBuyerCents: number | null = null,
+  ) {
+    const rawLowestCents =
+      items.find((x) => x.currentLowestCents !== null)?.currentLowestCents ?? null;
+    const sampleQuote = items.find((x) => x.currentQuote)?.currentQuote ?? null;
+    const undercut = sampleQuote
+      ? detectPriceUndercut(sampleQuote, this.wallet, {
+          maxQty: this.settings?.antiUndercutMaxQty ?? 3,
+          minGapPercent: this.settings?.antiUndercutMinGapPercent ?? 5,
+        })
+      : null;
+    const undercutSkipped = Boolean(
+      undercut &&
+        undercut.source === 'orderbook' &&
+        this.settings?.antiUndercutSkip &&
+        groupManualNewBuyerCents === null,
+    );
+    const effectiveLowestCents =
+      undercutSkipped && undercut ? undercut.anchorPriceCents : rawLowestCents;
+    return {
+      rawLowestCents,
+      effectiveLowestCents,
+      sampleQuote,
+      undercut,
+      undercutSkipped,
+    };
   }
 
   private getTargetRepricePrice(
@@ -1327,7 +1360,8 @@ export class BatchDelistUI {
     const lowPriceWarns: Array<{ name: string; newCents: number; refCents: number; pct: number }> = [];
     if (lowWarnPct > 0) {
       for (const p of plan) {
-        const ref = p.listing.currentLowestCents || p.oldBuyerPerUnitCents;
+        const marketRef = this.getGroupMarketReference([p.listing], null);
+        const ref = marketRef.effectiveLowestCents || p.oldBuyerPerUnitCents;
         if (ref > 0) {
           const pct = Math.round((p.target.buyerPaysCents / ref) * 100);
           if (pct < lowWarnPct) {
@@ -1989,24 +2023,16 @@ export class BatchDelistUI {
               : 'smbl-badge-danger';
 
         const pendingChangeCnt = items.filter((x) => x.hasPendingPriceChange).length;
-        const currentLowest = items.find((x) => x.currentLowestCents !== null)?.currentLowestCents ?? null;
-        const sampleQuote = items.find((x) => x.currentQuote)?.currentQuote ?? null;
-        const undercut = sampleQuote
-          ? detectPriceUndercut(sampleQuote, this.wallet, {
-              maxQty: this.settings?.antiUndercutMaxQty ?? 3,
-              minGapPercent: this.settings?.antiUndercutMinGapPercent ?? 5,
-            })
-          : null;
-        const undercutSkipped = Boolean(
-          undercut &&
-            undercut.source === 'orderbook' &&
-            this.settings?.antiUndercutSkip &&
-            group.manualNewBuyerCents === null,
-        );
+        const marketRef = this.getGroupMarketReference(items, group.manualNewBuyerCents);
+        const currentLowest = marketRef.rawLowestCents;
+        const compareLowest = marketRef.effectiveLowestCents;
+        const sampleQuote = marketRef.sampleQuote;
+        const undercut = marketRef.undercut;
+        const undercutSkipped = marketRef.undercutSkipped;
         const depthTooltip = sampleQuote ? formatSellDepthTooltip(sampleQuote, this.wallet, undercut) : '';
         const overpricedCnt =
-          currentLowest !== null
-            ? items.filter((x) => this.getItemBuyerPerUnit(x) > currentLowest).length
+          compareLowest !== null
+            ? items.filter((x) => this.getItemBuyerPerUnit(x) > compareLowest).length
             : 0;
 
         const badges: string[] = [
@@ -2031,9 +2057,9 @@ export class BatchDelistUI {
         }
 
         let currentPriceHtml = '<span class="smbl-muted">--</span>';
-        if (currentLowest !== null) {
-          const diff = hiBuyer - currentLowest;
-          const pct = currentLowest > 0 ? Math.round((diff / currentLowest) * 100) : 0;
+        if (currentLowest !== null && compareLowest !== null) {
+          const diff = hiBuyer - compareLowest;
+          const pct = compareLowest > 0 ? Math.round((diff / compareLowest) * 100) : 0;
           const anchorSub =
             undercut && undercut.source === 'orderbook'
               ? `<div class="smbl-anchor-sub${undercutSkipped ? ' smbl-anchor-active' : ''}">主力 ${escapeHtml(formatCents(undercut.anchorPriceCents, this.wallet))}</div>`

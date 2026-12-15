@@ -79,6 +79,7 @@ function save_history_json(history_json)
     local path = resolve_history_path()
     if path then
         local tmp_path = path .. ".tmp"
+        local bak_path = path .. ".bak"
         local f, err = io.open(tmp_path, "wb")
         if f then
             local ok_write, write_err = f:write(history_json)
@@ -86,14 +87,28 @@ function save_history_json(history_json)
             if ok_write then
                 local ok_rename, rename_err = os.rename(tmp_path, path)
                 if not ok_rename then
-                    -- On Windows os.rename fails when destination already exists
-                    os.remove(path)
+                    -- On Windows os.rename fails when destination already exists; move existing to .bak first so data is never lost
+                    os.remove(bak_path)
+                    local moved_bak = os.rename(path, bak_path)
                     ok_rename, rename_err = os.rename(tmp_path, path)
+                    if ok_rename then
+                        if moved_bak then
+                            os.remove(bak_path)
+                        end
+                    elseif moved_bak then
+                        -- Restore original file if replacement failed
+                        os.rename(bak_path, path)
+                    end
                 end
                 if ok_rename then
                     return true
                 end
-                os.remove(tmp_path)
+                -- Only remove tmp_path when original path is intact, otherwise keep tmp_path as recovery copy
+                local check_f = io.open(path, "rb")
+                if check_f then
+                    check_f:close()
+                    os.remove(tmp_path)
+                end
                 logger:warn("Failed to atomically replace history file (" .. path .. "): " .. tostring(rename_err))
             else
                 os.remove(tmp_path)

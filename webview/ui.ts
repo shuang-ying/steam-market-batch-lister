@@ -107,6 +107,7 @@ export class BatchListerUI {
   private historyDisplayLimit = 500;
   private historySaveTimer: number | null = null;
   private historySaveDirty = false;
+  private historySaveInFlight: Promise<void> | null = null;
   private activeView: 'sell' | 'history' = 'sell';
   private historySearchQuery = '';
   private historyAppFilter = 'all';
@@ -165,9 +166,28 @@ export class BatchListerUI {
       window.clearTimeout(this.historySaveTimer);
       this.historySaveTimer = null;
     }
+    if (this.historySaveInFlight) {
+      await this.historySaveInFlight;
+      if (!this.historySaveDirty) return;
+    }
     if (!this.historySaveDirty) return;
-    this.historySaveDirty = false;
-    await saveListingHistory(this.historyRecords);
+
+    const runner = (async () => {
+      while (this.historySaveDirty) {
+        this.historySaveDirty = false;
+        const snapshot = [...this.historyRecords];
+        await saveListingHistory(snapshot);
+      }
+    })();
+
+    this.historySaveInFlight = runner;
+    try {
+      await runner;
+    } finally {
+      if (this.historySaveInFlight === runner) {
+        this.historySaveInFlight = null;
+      }
+    }
   }
 
   private mountTriggerButtons(): void {
@@ -513,7 +533,8 @@ export class BatchListerUI {
         return;
       }
       this.historyRecords = [];
-      void saveListingHistory(this.historyRecords);
+      this.historySaveDirty = true;
+      void this.flushHistorySave();
       this.renderHistoryTabBadge();
       this.renderHistoryView();
       this.addLog('warn', '已清空本地全部上架记录');
