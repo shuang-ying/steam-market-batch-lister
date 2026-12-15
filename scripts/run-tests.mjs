@@ -1,13 +1,30 @@
 import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
+
+const testsDir = resolve('tests');
+const testFiles = readdirSync(testsDir)
+  .filter((name) => name.endsWith('.test.ts'))
+  .sort();
+
+if (testFiles.length === 0) {
+  throw new Error('No *.test.ts files found in tests/');
+}
+
+const entrySource = testFiles
+  .map((name) => `import './tests/${name}';`)
+  .join('\n');
 
 const outFile = resolve('dist/.test-bundle.mjs');
 mkdirSync(resolve('dist'), { recursive: true });
 
 await build({
-  entryPoints: [resolve('tests/pricing.test.ts')],
+  stdin: {
+    contents: entrySource,
+    resolveDir: resolve('.'),
+    loader: 'ts',
+  },
   bundle: true,
   platform: 'node',
   format: 'esm',

@@ -1,11 +1,14 @@
 import { build } from 'esbuild';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+
+const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8'));
+const version = typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.0.0';
 
 const banner = `// ==UserScript==
 // @name         Steam 市场批量上架助手 (Steam Market Batch Lister)
 // @namespace    com.steammarket.batchlister
-// @version      1.5.1
+// @version      ${version}
 // @description  支持 CS2 / Dota 2 / TF2 / Steam 通用库存批量查价与上架（最低卖价、卖家减 0.01、最高求购秒出、自定义价格）及市场我的出售挂单批量改价与批量下架
 // @match        https://steamcommunity.com/id/*/inventory*
 // @match        https://steamcommunity.com/profiles/*/inventory*
