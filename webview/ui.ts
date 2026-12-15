@@ -1,3 +1,4 @@
+import { debounce, escapeHtml, injectPluginStyles, nowTimeStr } from './dom-utils';
 import {
   fetchDailyExchangeRateToCny,
   getSavedCostPriceCny,
@@ -53,7 +54,6 @@ import {
   type CustomPriceOptions,
 } from './pricing';
 import { loadSettings, saveSettings } from './settings';
-import { PLUGIN_STYLES } from './styles';
 import type {
   CalculatedListingPrice,
   CustomPriceMode,
@@ -87,21 +87,6 @@ interface FailedSellItem {
   strategyLabel: string;
 }
 
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function nowTimeStr(): string {
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-
 export class BatchListerUI {
   private settings: PluginSettings | null = null;
   private wallet: WalletFeeConfig = createWalletFeeConfig(null);
@@ -116,8 +101,12 @@ export class BatchListerUI {
   private expandedGroupKeys = new Set<string>();
   private logs: LogEntry[] = [];
   private failedQueue: FailedSellItem[] = [];
+  private pendingSellPlan: FailedSellItem[] = [];
   private historyRecords: ListingHistoryRecord[] = [];
   private historyStoragePath = '';
+  private historyDisplayLimit = 500;
+  private historySaveTimer: number | null = null;
+  private historySaveDirty = false;
   private activeView: 'sell' | 'history' = 'sell';
   private historySearchQuery = '';
   private historyAppFilter = 'all';
@@ -159,11 +148,26 @@ export class BatchListerUI {
   }
 
   private injectStyles(): void {
-    if (document.getElementById('smbl-styles')) return;
-    const style = document.createElement('style');
-    style.id = 'smbl-styles';
-    style.textContent = PLUGIN_STYLES;
-    document.head.appendChild(style);
+    injectPluginStyles();
+  }
+
+  private scheduleHistorySave(): void {
+    this.historySaveDirty = true;
+    if (this.historySaveTimer !== null) return;
+    this.historySaveTimer = window.setTimeout(() => {
+      this.historySaveTimer = null;
+      void this.flushHistorySave();
+    }, 1500);
+  }
+
+  private async flushHistorySave(): Promise<void> {
+    if (this.historySaveTimer !== null) {
+      window.clearTimeout(this.historySaveTimer);
+      this.historySaveTimer = null;
+    }
+    if (!this.historySaveDirty) return;
+    this.historySaveDirty = false;
+    await saveListingHistory(this.historyRecords);
   }
 
   private mountTriggerButtons(): void {
@@ -478,18 +482,24 @@ export class BatchListerUI {
       this.switchView(view);
     });
 
-    $<HTMLInputElement>('smbl-hist-search').addEventListener('input', (e) => {
-      this.historySearchQuery = (e.target as HTMLInputElement).value.trim().toLowerCase();
+    const onHistSearch = debounce((val: string) => {
+      this.historySearchQuery = val.trim().toLowerCase();
+      this.historyDisplayLimit = 500;
       this.renderHistoryView();
+    }, 150);
+    $<HTMLInputElement>('smbl-hist-search').addEventListener('input', (e) => {
+      onHistSearch((e.target as HTMLInputElement).value);
     });
 
     $<HTMLSelectElement>('smbl-hist-app').addEventListener('change', (e) => {
       this.historyAppFilter = (e.target as HTMLSelectElement).value;
+      this.historyDisplayLimit = 500;
       this.renderHistoryView();
     });
 
     $<HTMLSelectElement>('smbl-hist-range').addEventListener('change', (e) => {
       this.historyRangeFilter = (e.target as HTMLSelectElement).value as 'all' | 'today' | '7d' | '30d';
+      this.historyDisplayLimit = 500;
       this.renderHistoryView();
     });
 
@@ -510,12 +520,20 @@ export class BatchListerUI {
     });
 
     $<HTMLTableSectionElement>('smbl-hist-tbody').addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-del-id]');
+      const targetEl = e.target as HTMLElement;
+      const moreBtn = targetEl.closest<HTMLButtonElement>('button[data-load-more-history]');
+      if (moreBtn) {
+        this.historyDisplayLimit += 500;
+        this.renderHistoryView();
+        return;
+      }
+      const btn = targetEl.closest<HTMLButtonElement>('button[data-del-id]');
       if (!btn) return;
       const id = btn.dataset.delId;
       if (!id) return;
       this.historyRecords = this.historyRecords.filter((r) => r.id !== id);
-      void saveListingHistory(this.historyRecords);
+      this.historySaveDirty = true;
+      void this.flushHistorySave();
       this.renderHistoryTabBadge();
       this.renderHistoryView();
     });
@@ -553,10 +571,25 @@ export class BatchListerUI {
       }
     });
 
-    $<HTMLInputElement>('smbl-search-input').addEventListener('input', (e) => {
-      this.searchQuery = (e.target as HTMLInputElement).value.trim().toLowerCase();
+    const onSearchInput = debounce((val: string) => {
+      this.searchQuery = val.trim().toLowerCase();
       this.renderTable();
       this.renderSummary();
+    }, 150);
+    $<HTMLInputElement>('smbl-search-input').addEventListener('input', (e) => {
+      onSearchInput((e.target as HTMLInputElement).value);
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (this.modalEl?.classList.contains('smbl-open')) {
+        this.pendingSellPlan = [];
+        this.modalEl.classList.remove('smbl-open');
+        return;
+      }
+      if (this.isOpen && this.isRunningTask === 'none') {
+        this.closePanel();
+      }
     });
 
     $<HTMLButtonElement>('smbl-sel-all-btn').addEventListener('click', () => this.selectFiltered('all'));
@@ -855,12 +888,19 @@ export class BatchListerUI {
     });
 
     $<HTMLButtonElement>('smbl-modal-cancel').addEventListener('click', () => {
+      this.pendingSellPlan = [];
       this.modalEl?.classList.remove('smbl-open');
     });
 
     $<HTMLButtonElement>('smbl-modal-confirm').addEventListener('click', () => {
+      const snapshot = this.pendingSellPlan;
+      this.pendingSellPlan = [];
       this.modalEl?.classList.remove('smbl-open');
-      void this.runBatchSell();
+      if (snapshot.length > 0) {
+        void this.executeSellPlan(snapshot);
+      } else {
+        void this.runBatchSell();
+      }
     });
 
     // Delegated table interactions
@@ -1026,8 +1066,10 @@ export class BatchListerUI {
       this.abortController?.abort();
     }
     this.isOpen = false;
+    this.pendingSellPlan = [];
     this.backdropEl?.classList.remove('smbl-open');
     this.modalEl?.classList.remove('smbl-open');
+    void this.flushHistorySave();
   }
 
   private async handleSwitchGameTab(appid: number): Promise<void> {
@@ -1075,6 +1117,12 @@ export class BatchListerUI {
         'ok',
         `扫描完成 [${this.currentAppName}]：共 ${this.totalScannedAssets} 件，可上架 ${result.assets.length} 件（${this.groups.length} 组）｜钱包 ${this.wallet.currencyCode}${this.wallet.walletDetected ? '' : '(未检测到，使用默认)'} 费率 ${(this.wallet.steamFeePercent * 100).toFixed(0)}%+${(this.wallet.publisherFeePercentDefault * 100).toFixed(0)}%`,
       );
+      if (result.truncated) {
+        this.addLog(
+          'warn',
+          '库存已达单次 API 分页上限（25 页），超出部分的物品未继续拉取；上架一批后重新扫描即可加载剩余物品',
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.addLog('err', `扫描失败：${msg}`);
@@ -1861,6 +1909,7 @@ export class BatchListerUI {
       </div>
     `;
 
+    this.pendingSellPlan = summary.plan;
     this.modalEl?.classList.add('smbl-open');
   }
 
@@ -1971,7 +2020,7 @@ export class BatchListerUI {
             strategyLabel: task.strategyLabel,
           });
           this.historyRecords.unshift(record);
-          void saveListingHistory(this.historyRecords);
+          this.scheduleHistorySave();
           this.renderHistoryTabBadge();
           this.removeSoldAssetFromGroups(task.groupKey, task.assetid);
         } else {
@@ -2055,6 +2104,7 @@ export class BatchListerUI {
         this.addLog('err', `批量上架异常中断：${err instanceof Error ? err.message : String(err)}`);
       }
     } finally {
+      await this.flushHistorySave();
       this.failedQueue = newFailed;
       this.isRunningTask = 'none';
       this.isPaused = false;
@@ -2723,7 +2773,7 @@ export class BatchListerUI {
       return;
     }
 
-    const displayList = filtered.slice(0, 500);
+    const displayList = filtered.slice(0, this.historyDisplayLimit);
     const hiddenCount = filtered.length - displayList.length;
 
     tbody.innerHTML =
@@ -2772,7 +2822,7 @@ export class BatchListerUI {
         })
         .join('') +
       (hiddenCount > 0
-        ? `<tr><td colspan="9" class="smbl-empty" style="padding:12px;">仅展示最新 500 条，其余 ${hiddenCount} 条可通过上方搜索/筛选或「导出 CSV」查看完整数据。</td></tr>`
+        ? `<tr><td colspan="9" class="smbl-empty" style="padding:12px;">当前已展示 ${displayList.length} 条，剩余 ${hiddenCount} 条 <button type="button" class="smbl-btn" data-load-more-history="1" style="margin-left:8px;">加载更多 (+500 条)</button></td></tr>`
         : '');
   }
 

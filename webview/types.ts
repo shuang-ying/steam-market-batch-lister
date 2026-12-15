@@ -294,6 +294,8 @@ export interface MarketListingItem {
   selected: boolean;
   /** Optional current market quote for overpriced comparison & reprice */
   currentLowestCents: number | null;
+  /** Optional full market quote (with sellOrderLevels) for anti-undercut reprice protection */
+  currentQuote?: MarketPriceQuote | null;
   /** Optional per-row manual override for new buyer-pays price (per unit, minor units) */
   manualNewBuyerCents?: number | null;
 }

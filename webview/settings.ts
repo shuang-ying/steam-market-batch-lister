@@ -15,7 +15,7 @@ function getBackendBridge(): MillenniumWebviewBackend | null {
   return null;
 }
 
-function sanitizeSettings(raw: unknown): PluginSettings {
+export function sanitizeSettings(raw: unknown): PluginSettings {
   if (!raw || typeof raw !== 'object') {
     return { ...DEFAULT_SETTINGS };
   }

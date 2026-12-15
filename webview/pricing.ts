@@ -744,6 +744,12 @@ export interface RepriceStrategyOptions {
   fixedPriceCents: number;
   /** Force rounding seller payout to whole currency units */
   roundToWholeUnits?: boolean;
+  /** Auto-skip low-volume undercut sell tiers when repricing off lowest sell */
+  antiUndercutSkip?: boolean;
+  /** Max cumulative items in front tiers to consider as price suppression bait (default 3) */
+  antiUndercutMaxQty?: number;
+  /** Min percentage gap between bait tier and main tier to flag as undercut (default 5%) */
+  antiUndercutMinGapPercent?: number;
 }
 
 /**
@@ -755,6 +761,7 @@ export function resolveListingRepricePrice(
   params: {
     currentBuyerPerUnitCents: number;
     currentLowestCents: number | null;
+    currentQuote?: MarketPriceQuote | null;
     manualNewBuyerCents?: number | null;
     publisherFeePercent: number;
   },
@@ -779,19 +786,30 @@ export function resolveListingRepricePrice(
     );
   }
 
+  let effectiveLowestCents = params.currentLowestCents;
+  if (options.antiUndercutSkip && params.currentQuote) {
+    const undercut = detectPriceUndercut(params.currentQuote, wallet, {
+      maxQty: options.antiUndercutMaxQty ?? 3,
+      minGapPercent: options.antiUndercutMinGapPercent ?? 5,
+    });
+    if (undercut && undercut.source === 'orderbook') {
+      effectiveLowestCents = undercut.anchorPriceCents;
+    }
+  }
+
   switch (strategy) {
     case 'lowest_sell': {
-      if (params.currentLowestCents === null || params.currentLowestCents <= 0) return null;
+      if (effectiveLowestCents === null || effectiveLowestCents <= 0) return null;
       return calculateSellerReceivesFromBuyerPays(
-        Math.max(minBuyer, Math.floor(params.currentLowestCents)),
+        Math.max(minBuyer, Math.floor(effectiveLowestCents)),
         params.publisherFeePercent,
         wallet,
         forceWhole,
       );
     }
     case 'lowest_sell_minus_1': {
-      if (params.currentLowestCents === null || params.currentLowestCents <= 0) return null;
-      const target = Math.max(minBuyer, Math.floor(params.currentLowestCents) - step);
+      if (effectiveLowestCents === null || effectiveLowestCents <= 0) return null;
+      const target = Math.max(minBuyer, Math.floor(effectiveLowestCents) - step);
       return calculateSellerReceivesFromBuyerPays(
         target,
         params.publisherFeePercent,

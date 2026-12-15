@@ -1,3 +1,4 @@
+import { debounce, escapeHtml, injectPluginStyles, nowTimeStr } from './dom-utils';
 import { fetchDailyExchangeRateToCny } from './exchange-rate';
 import { formatHistoryDateTime } from './history';
 import { resolveSteamPageContext } from './inventory';
@@ -25,14 +26,15 @@ import {
   centsToCnyYuan,
   centsToInputValue,
   createWalletFeeConfig,
+  detectPriceUndercut,
   formatCents,
   formatCnyYuan,
+  formatSellDepthTooltip,
   getRepriceStrategyLabel,
   inputValueToCents,
   resolveListingRepricePrice,
 } from './pricing';
 import { loadSettings, saveSettings } from './settings';
-import { PLUGIN_STYLES } from './styles';
 import type {
   CalculatedListingPrice,
   ExchangeRateInfo,
@@ -59,21 +61,6 @@ interface RepricePlanItem {
   target: CalculatedListingPrice;
   rawCurrencyId: number;
   publisherFeePercent: number;
-}
-
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function nowTimeStr(): string {
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 function getStatusLabel(status: MarketListingStatus): string {
@@ -145,11 +132,7 @@ export class BatchDelistUI {
   }
 
   private injectStyles(): void {
-    if (document.getElementById('smbl-styles')) return;
-    const style = document.createElement('style');
-    style.id = 'smbl-styles';
-    style.textContent = PLUGIN_STYLES;
-    document.head.appendChild(style);
+    injectPluginStyles();
   }
 
   private mountTriggerButtons(): void {
@@ -220,13 +203,43 @@ export class BatchDelistUI {
       return true;
     };
 
+    let observerDebounce = 0;
+    let observerStopTimer = 0;
+    const observer = new MutationObserver(() => {
+      if (document.getElementById('smbl-delist-inline-btn')?.isConnected) {
+        observer.disconnect();
+        return;
+      }
+      if (observerDebounce) return;
+      observerDebounce = window.setTimeout(() => {
+        observerDebounce = 0;
+        if (tryMountInline()) {
+          observer.disconnect();
+        }
+      }, 500);
+    });
+
+    const startTransientObserver = () => {
+      if (document.getElementById('smbl-delist-inline-btn')?.isConnected) return;
+      observer.observe(document.body, { childList: true, subtree: true });
+      if (observerStopTimer) window.clearTimeout(observerStopTimer);
+      observerStopTimer = window.setTimeout(() => {
+        observerStopTimer = 0;
+        observer.disconnect();
+      }, 10000);
+    };
+
     const scheduleTryMount = () => {
       if (tryMountInline()) return;
+      startTransientObserver();
       let tries = 0;
       const timer = window.setInterval(() => {
         tries += 1;
         if (tryMountInline() || tries >= 25) {
           window.clearInterval(timer);
+          if (document.getElementById('smbl-delist-inline-btn')?.isConnected) {
+            observer.disconnect();
+          }
         }
       }, 400);
     };
@@ -243,17 +256,6 @@ export class BatchDelistUI {
     window.addEventListener('popstate', onRouteChange);
     const nav = (window as unknown as { navigation?: EventTarget }).navigation;
     nav?.addEventListener?.('currententrychange', onRouteChange);
-
-    let observerDebounce = 0;
-    const observer = new MutationObserver(() => {
-      if (document.getElementById('smbl-delist-inline-btn')?.isConnected) return;
-      if (observerDebounce) return;
-      observerDebounce = window.setTimeout(() => {
-        observerDebounce = 0;
-        tryMountInline();
-      }, 500);
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
   }
 
   private createPanelDom(): void {
@@ -440,10 +442,27 @@ export class BatchDelistUI {
       void this.loadAllListings();
     });
 
-    $<HTMLInputElement>('smbl-dl-search').addEventListener('input', (e) => {
-      this.searchQuery = (e.target as HTMLInputElement).value.trim().toLowerCase();
+    const onSearchInput = debounce((val: string) => {
+      this.searchQuery = val.trim().toLowerCase();
       this.renderTable();
       this.renderSummary();
+    }, 150);
+    $<HTMLInputElement>('smbl-dl-search').addEventListener('input', (e) => {
+      onSearchInput((e.target as HTMLInputElement).value);
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (this.modalEl?.classList.contains('smbl-open')) {
+        this.pendingModalMode = 'none';
+        this.pendingRepricePlan = [];
+        this.pendingDelistPlan = [];
+        this.modalEl.classList.remove('smbl-open');
+        return;
+      }
+      if (this.backdropEl?.classList.contains('smbl-open') && this.isRunningTask === 'none') {
+        this.closePanel();
+      }
     });
 
     $<HTMLSelectElement>('smbl-dl-app').addEventListener('change', (e) => {
@@ -889,6 +908,7 @@ export class BatchDelistUI {
       {
         currentBuyerPerUnitCents: this.getItemBuyerPerUnit(item),
         currentLowestCents: item.currentLowestCents,
+        currentQuote: item.currentQuote,
         manualNewBuyerCents: manual,
         publisherFeePercent: this.getItemPublisherFeeRate(item),
       },
@@ -898,6 +918,9 @@ export class BatchDelistUI {
         percent: this.repricePercent,
         fixedPriceCents: this.repriceFixedCents,
         roundToWholeUnits: Boolean(this.settings?.roundToWholeUnits),
+        antiUndercutSkip: Boolean(this.settings?.antiUndercutSkip),
+        antiUndercutMaxQty: this.settings?.antiUndercutMaxQty ?? 3,
+        antiUndercutMinGapPercent: this.settings?.antiUndercutMinGapPercent ?? 5,
       },
     );
   }
@@ -1172,6 +1195,17 @@ export class BatchDelistUI {
           });
           for (const it of batch) {
             it.currentLowestCents = quote.lowestSellCents;
+            it.currentQuote = quote;
+          }
+          const detectedUndercut = detectPriceUndercut(quote, this.wallet, {
+            maxQty: this.settings.antiUndercutMaxQty,
+            minGapPercent: this.settings.antiUndercutMinGapPercent,
+          });
+          if (detectedUndercut && detectedUndercut.source === 'orderbook') {
+            this.addLog(
+              'warn',
+              `[疑似压价] ${sample.displayName}：最低 ${formatCents(detectedUndercut.lowestPriceCents, this.wallet)}（仅 ${detectedUndercut.undercutQty} 件），主力档 ${formatCents(detectedUndercut.anchorPriceCents, this.wallet)}（低 ${detectedUndercut.dropPercent.toFixed(1)}%）${this.settings.antiUndercutSkip ? ' → 改价将自动按主力档参考' : ''}`,
+            );
           }
           okCount += 1;
           consecutive429 = 0;
@@ -1956,6 +1990,20 @@ export class BatchDelistUI {
 
         const pendingChangeCnt = items.filter((x) => x.hasPendingPriceChange).length;
         const currentLowest = items.find((x) => x.currentLowestCents !== null)?.currentLowestCents ?? null;
+        const sampleQuote = items.find((x) => x.currentQuote)?.currentQuote ?? null;
+        const undercut = sampleQuote
+          ? detectPriceUndercut(sampleQuote, this.wallet, {
+              maxQty: this.settings?.antiUndercutMaxQty ?? 3,
+              minGapPercent: this.settings?.antiUndercutMinGapPercent ?? 5,
+            })
+          : null;
+        const undercutSkipped = Boolean(
+          undercut &&
+            undercut.source === 'orderbook' &&
+            this.settings?.antiUndercutSkip &&
+            group.manualNewBuyerCents === null,
+        );
+        const depthTooltip = sampleQuote ? formatSellDepthTooltip(sampleQuote, this.wallet, undercut) : '';
         const overpricedCnt =
           currentLowest !== null
             ? items.filter((x) => this.getItemBuyerPerUnit(x) > currentLowest).length
@@ -1973,18 +2021,30 @@ export class BatchDelistUI {
             `<span class="smbl-badge smbl-badge-warn" title="已有待令牌/邮箱确认的新价格">待改价确认${pendingChangeCnt > 1 ? ` ×${pendingChangeCnt}` : ''}</span>`,
           );
         }
+        if (undercut && undercut.source === 'orderbook') {
+          const ucLabel = undercutSkipped
+            ? `🛡 已避压价(前${undercut.undercutQty}件)`
+            : `⚠ 疑似压价(前${undercut.undercutQty}件)`;
+          badges.push(
+            `<span class="smbl-badge ${undercutSkipped ? 'smbl-badge-ok' : 'smbl-badge-warn'}" title="${escapeHtml(depthTooltip)}">${escapeHtml(ucLabel)}</span>`,
+          );
+        }
 
         let currentPriceHtml = '<span class="smbl-muted">--</span>';
         if (currentLowest !== null) {
           const diff = hiBuyer - currentLowest;
           const pct = currentLowest > 0 ? Math.round((diff / currentLowest) * 100) : 0;
+          const anchorSub =
+            undercut && undercut.source === 'orderbook'
+              ? `<div class="smbl-anchor-sub${undercutSkipped ? ' smbl-anchor-active' : ''}">主力 ${escapeHtml(formatCents(undercut.anchorPriceCents, this.wallet))}</div>`
+              : '';
           if (overpricedCnt > 0) {
             badges.push(
               `<span class="smbl-badge smbl-badge-warn">高于现价${items.length > 1 ? ` ${overpricedCnt}/${items.length}件` : ` +${pct}%`}</span>`,
             );
-            currentPriceHtml = `<div class="smbl-price-sell">${escapeHtml(formatCents(currentLowest, this.wallet))}</div><div class="smbl-anchor-sub">高出 ${escapeHtml(formatCents(diff, this.wallet))}</div>`;
+            currentPriceHtml = `<div class="smbl-price-sell${undercutSkipped ? ' smbl-price-struck' : ''}" title="${escapeHtml(depthTooltip)}">${escapeHtml(formatCents(currentLowest, this.wallet))}</div>${anchorSub || `<div class="smbl-anchor-sub">高出 ${escapeHtml(formatCents(diff, this.wallet))}</div>`}`;
           } else {
-            currentPriceHtml = `<div class="smbl-price-net">${escapeHtml(formatCents(currentLowest, this.wallet))}</div><div class="smbl-cny-sub">已处低位</div>`;
+            currentPriceHtml = `<div class="smbl-price-net${undercutSkipped ? ' smbl-price-struck' : ''}" title="${escapeHtml(depthTooltip)}">${escapeHtml(formatCents(currentLowest, this.wallet))}</div>${anchorSub || `<div class="smbl-cny-sub">已处低位</div>`}`;
           }
         }
 
