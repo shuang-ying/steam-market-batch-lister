@@ -1372,6 +1372,7 @@ async function fetchSsrListingCategory(
     signal?: AbortSignal;
     onProgress?: (loaded: number, total: number) => void;
     onRateLimit?: (waitMs: number, attempt: number) => void;
+    onDebug?: (msg: string) => void;
   },
 ): Promise<{ items: MarketListingItem[]; total: number }> {
   const items: MarketListingItem[] = [];
@@ -1380,8 +1381,9 @@ async function fetchSsrListingCategory(
   let count = 50;
   let total = 0;
   let pageGuard = 0;
+  const maxPages = 80;
 
-  while (pageGuard < 80) {
+  while (pageGuard < maxPages) {
     pageGuard += 1;
     const raw = await callMarketSsrQueryAction<RawSteamSsrQueryMyListingsResponse>(
       'QueryMyListings',
@@ -1412,6 +1414,13 @@ async function fetchSsrListingCategory(
     options?.onProgress?.(items.length, Math.max(total, items.length));
 
     if (!parsed.hasMore || parsed.items.length === 0) {
+      break;
+    }
+
+    if (pageGuard >= maxPages) {
+      options?.onDebug?.(
+        `挂单分类 ${category} 已达单次分页上限（${maxPages} 页 / 已加载 ${items.length} 条，总计 ${total} 条），其余挂单未继续拉取`,
+      );
       break;
     }
 
@@ -1537,6 +1546,7 @@ export async function fetchAllMyMarketListings(options?: {
       signal: options?.signal,
       onProgress: options?.onProgress,
       onRateLimit: options?.onRateLimit,
+      onDebug: options?.onDebug,
     });
 
     const seenIds = new Set<string>();

@@ -3,6 +3,19 @@ local millennium = require("millennium")
 local ok_http, http = pcall(require, "http")
 local ok_fs, fs = pcall(require, "fs")
 
+local ALLOWED_HTTP_HOSTS = {
+    ["open.er-api.com"] = true,
+    ["cdn.jsdelivr.net"] = true,
+    ["api.frankfurter.app"] = true,
+}
+
+local function detect_path_sep(path)
+    if type(path) == "string" and path:find("/", 1, true) and not path:find("\\", 1, true) then
+        return "/"
+    end
+    return "\\"
+end
+
 local function resolve_history_path()
     local base = nil
     local ok_inst, inst = pcall(millennium.get_install_path)
@@ -11,17 +24,19 @@ local function resolve_history_path()
     else
         local ok_steam, sp = pcall(millennium.steam_path)
         if ok_steam and type(sp) == "string" and #sp > 0 then
-            base = sp .. "\\millennium"
+            local sep = detect_path_sep(sp)
+            base = sp .. sep .. "millennium"
         end
     end
     if not base then
         return nil
     end
-    local config_dir = base .. "\\config"
+    local sep = detect_path_sep(base)
+    local config_dir = base .. sep .. "config"
     if ok_fs and type(fs) == "table" and type(fs.create_directories) == "function" then
         pcall(fs.create_directories, config_dir)
     end
-    return config_dir .. "\\smbl_listing_history.json"
+    return config_dir .. sep .. "smbl_listing_history.json"
 end
 
 ---@ffi
@@ -63,13 +78,29 @@ function save_history_json(history_json)
     end
     local path = resolve_history_path()
     if path then
-        local f, err = io.open(path, "wb")
+        local tmp_path = path .. ".tmp"
+        local f, err = io.open(tmp_path, "wb")
         if f then
-            f:write(history_json)
+            local ok_write, write_err = f:write(history_json)
             f:close()
-            return true
+            if ok_write then
+                local ok_rename, rename_err = os.rename(tmp_path, path)
+                if not ok_rename then
+                    -- On Windows os.rename fails when destination already exists
+                    os.remove(path)
+                    ok_rename, rename_err = os.rename(tmp_path, path)
+                end
+                if ok_rename then
+                    return true
+                end
+                os.remove(tmp_path)
+                logger:warn("Failed to atomically replace history file (" .. path .. "): " .. tostring(rename_err))
+            else
+                os.remove(tmp_path)
+                logger:warn("Failed to write temp history file (" .. tmp_path .. "): " .. tostring(write_err))
+            end
         else
-            logger:warn("Failed to write history file (" .. path .. "): " .. tostring(err))
+            logger:warn("Failed to open temp history file (" .. tmp_path .. "): " .. tostring(err))
         end
     end
     local ok, set_err = millennium.config.set("listing_history", history_json)
@@ -88,7 +119,12 @@ function http_get_text(url)
     if not ok_http or type(http) ~= "table" or type(http.get) ~= "function" then
         return ""
     end
-    if type(url) ~= "string" or not url:match("^https://") then
+    if type(url) ~= "string" then
+        return ""
+    end
+    local host = url:match("^https://([^/%?#:]+)")
+    if not host or not ALLOWED_HTTP_HOSTS[host:lower()] then
+        logger:warn("http_get_text blocked non-whitelisted URL host: " .. tostring(host))
         return ""
     end
     local ok_call, res, err = pcall(http.get, url, { timeout = 10, follow_redirects = true })

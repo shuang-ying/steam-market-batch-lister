@@ -244,8 +244,13 @@ export function computeHistoryStats(records: ListingHistoryRecord[]): HistorySum
   };
 }
 
-function escapeCsvCell(val: string | number | null | undefined): string {
-  const str = val === null || val === undefined ? '' : String(val);
+export function escapeCsvCell(val: string | number | null | undefined): string {
+  if (val === null || val === undefined) return '';
+  let str = String(val);
+  // Prevent CSV formula injection when opened in Excel/Sheets
+  if (typeof val === 'string' && /^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

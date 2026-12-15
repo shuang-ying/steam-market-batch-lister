@@ -669,16 +669,18 @@ async function fetchInventoryViaApi(
   appid: number,
   contextIds: string[],
   wallet: WalletFeeConfig,
-): Promise<{ assets: InventoryAssetItem[]; totalScanned: number }> {
+): Promise<{ assets: InventoryAssetItem[]; totalScanned: number; truncated: boolean }> {
   const seenAssetKeys = new Set<string>();
   const allAssets: InventoryAssetItem[] = [];
   let totalScanned = 0;
+  let truncated = false;
+  const maxPages = 25;
 
   for (const contextid of contextIds) {
     let startAssetId: string | undefined;
     let pageCount = 0;
 
-    while (pageCount < 25) {
+    while (pageCount < maxPages) {
       pageCount += 1;
       const params = new URLSearchParams({
         l: 'schinese',
@@ -720,6 +722,10 @@ async function fetchInventoryViaApi(
       }
 
       if (data.more_items && data.last_assetid) {
+        if (pageCount >= maxPages) {
+          truncated = true;
+          break;
+        }
         startAssetId = data.last_assetid;
         await new Promise((r) => window.setTimeout(r, 400));
       } else {
@@ -728,7 +734,7 @@ async function fetchInventoryViaApi(
     }
   }
 
-  return { assets: allAssets, totalScanned };
+  return { assets: allAssets, totalScanned, truncated };
 }
 
 /**
@@ -742,6 +748,7 @@ export async function loadActiveSteamInventory(wallet: WalletFeeConfig): Promise
   appName: string;
   assets: InventoryAssetItem[];
   totalScanned: number;
+  truncated?: boolean;
 }> {
   const win = getSteamWindow();
   const ctx = resolveSteamPageContext();
@@ -789,8 +796,13 @@ export async function loadActiveSteamInventory(wallet: WalletFeeConfig): Promise
     appInfo?.name ||
     `App ${appid}`;
 
-  const { assets, totalScanned } = await fetchInventoryViaApi(steamId, appid, contextIds, wallet);
-  return { appid, appName, assets, totalScanned };
+  const { assets, totalScanned, truncated } = await fetchInventoryViaApi(
+    steamId,
+    appid,
+    contextIds,
+    wallet,
+  );
+  return { appid, appName, assets, totalScanned, truncated };
 }
 
 /**
