@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { escapeCsvCell, buildHistoryCsv } from '../webview/history';
 import { createWalletFeeConfig, resolveListingRepricePrice } from '../webview/pricing';
 import { sanitizeSettings } from '../webview/settings';
-import { escapeHtml, nowTimeStr, debounce } from '../webview/dom-utils';
+import { escapeHtml, nowTimeStr, debounce, withTimeout } from '../webview/dom-utils';
 import {
   DEFAULT_SETTINGS,
   type ListingHistoryRecord,
@@ -183,4 +183,11 @@ test('dom-utils escapeHtml, nowTimeStr, and debounce work as expected', async ()
 
   await new Promise((resolve) => setTimeout(resolve, 60));
   assert.deepEqual(calls, ['c']);
+
+  // withTimeout resolves fast promises and rejects hanging ones
+  assert.equal(await withTimeout(Promise.resolve(42), 100), 42);
+  await assert.rejects(
+    () => withTimeout(new Promise(() => {}), 25),
+    /IPC timeout after 25ms/,
+  );
 });

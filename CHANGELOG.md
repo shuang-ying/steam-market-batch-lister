@@ -4,6 +4,16 @@
 
 ---
 
+## [v1.5.3] - 2026-12-25
+
+### 🐛 问题修复
+- **兼容 Millennium v3.9.0+ WebKit 安全策略（修复库存页/市场页按钮不显示的问题）**：
+  - 将库存批量上架工作台（`BatchListerUI`）与市场批量管理工作台（`BatchDelistUI`）改为**先同步读取本地缓存并立即挂载入口按钮与面板**，再在后台异步同步 Millennium Lua 后端配置与磁盘历史记录，避免被隔离世界 FFI 调用阻塞；
+  - 为 `settings.ts`、`history.ts`（2.5s）和 `exchange-rate.ts`（5s）的所有 Lua FFI 调用增加 `withTimeout` 超时保护与自动回退兜底，同时完全向下兼容 Millennium `>= v3.4.0` 与浏览器油猴版；
+  - 扩展库存页面匹配规则支持 `/my/inventory` 及带子路径的 URL，并新增 `steamcommunity.com` SPA 路由切换自动挂载监听与库存筛选栏按钮延迟重试挂载。
+
+---
+
 ## [v1.5.2] - 2026-12-15
 
 ### ✨ 功能与体验优化

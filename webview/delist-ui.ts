@@ -34,7 +34,7 @@ import {
   inputValueToCents,
   resolveListingRepricePrice,
 } from './pricing';
-import { loadSettings, saveSettings } from './settings';
+import { loadSettings, loadSettingsSync, saveSettings } from './settings';
 import type {
   CalculatedListingPrice,
   ExchangeRateInfo,
@@ -121,10 +121,18 @@ export class BatchDelistUI {
     this.injectStyles();
     const ctx = resolveSteamPageContext();
     this.wallet = createWalletFeeConfig(ctx.walletInfo);
-    this.settings = await loadSettings();
+    // Load localStorage synchronously first so buttons & panel mount immediately even if Lua FFI is slow/blocked
+    this.settings = loadSettingsSync();
 
     this.mountTriggerButtons();
     this.createPanelDom();
+
+    void loadSettings().then((settings) => {
+      this.settings = settings;
+      this.syncSettingsControls();
+      this.renderTable();
+      this.renderSummary();
+    });
   }
 
   private rebuildGroups(): void {

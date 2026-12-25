@@ -1,3 +1,4 @@
+import { withTimeout } from './dom-utils';
 import { DEFAULT_SETTINGS, type PluginSettings } from './types';
 
 const SETTINGS_STORAGE_KEY = 'smbl_settings_v1';
@@ -123,12 +124,27 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
+/**
+ * Synchronously reads cached settings from localStorage (instant, never blocks UI mount).
+ */
+export function loadSettingsSync(): PluginSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (raw) {
+      return sanitizeSettings(JSON.parse(raw));
+    }
+  } catch {
+    // ignore
+  }
+  return { ...DEFAULT_SETTINGS };
+}
+
 export async function loadSettings(): Promise<PluginSettings> {
   // Prefer Millennium Lua backend persistent config so settings sync between Steam Settings and Webview
   const bridge = getBackendBridge();
   if (bridge?.get_settings_json) {
     try {
-      const jsonStr = await bridge.get_settings_json();
+      const jsonStr = await withTimeout(bridge.get_settings_json(), 2500);
       if (jsonStr) {
         const parsed = sanitizeSettings(JSON.parse(jsonStr));
         try {
@@ -143,15 +159,7 @@ export async function loadSettings(): Promise<PluginSettings> {
     }
   }
 
-  try {
-    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (raw) {
-      return sanitizeSettings(JSON.parse(raw));
-    }
-  } catch {
-    // ignore
-  }
-  return { ...DEFAULT_SETTINGS };
+  return loadSettingsSync();
 }
 
 export async function saveSettings(settings: PluginSettings): Promise<void> {
@@ -167,7 +175,7 @@ export async function saveSettings(settings: PluginSettings): Promise<void> {
   const bridge = getBackendBridge();
   if (bridge?.save_settings_json) {
     try {
-      await bridge.save_settings_json(serialized);
+      await withTimeout(bridge.save_settings_json(serialized), 3000);
     } catch {
       // ignore IPC failure
     }

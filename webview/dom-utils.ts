@@ -37,3 +37,36 @@ export function debounce<Args extends unknown[]>(
     }, delayMs);
   };
 }
+
+/**
+ * Guards Millennium Lua FFI promises against hanging indefinitely (e.g. if a host
+ * runtime update silently drops an isolated-world IPC binding call without replying).
+ */
+export function withTimeout<T>(promise: Promise<T>, timeoutMs = 2500): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`IPC timeout after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+
+    promise.then(
+      (val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      },
+      (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      },
+    );
+  });
+}

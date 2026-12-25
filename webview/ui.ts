@@ -12,6 +12,7 @@ import {
   formatRecordCents,
   getHistoryStoragePath,
   loadListingHistory,
+  loadListingHistorySync,
   saveListingHistory,
 } from './history';
 import {
@@ -53,7 +54,7 @@ import {
   signedInputValueToCents,
   type CustomPriceOptions,
 } from './pricing';
-import { loadSettings, saveSettings } from './settings';
+import { loadSettings, loadSettingsSync, saveSettings } from './settings';
 import type {
   CalculatedListingPrice,
   CustomPriceMode,
@@ -135,9 +136,10 @@ export class BatchListerUI {
     this.injectStyles();
     const ctx = resolveSteamPageContext();
     this.wallet = createWalletFeeConfig(ctx.walletInfo);
-    this.settings = await loadSettings();
-    this.historyRecords = await loadListingHistory();
-    this.historyStoragePath = await getHistoryStoragePath();
+    // Load localStorage synchronously first so buttons & panel mount immediately even if Lua FFI is slow/blocked
+    this.settings = loadSettingsSync();
+    this.historyRecords = loadListingHistorySync();
+    this.historyStoragePath = '浏览器本地存储 (localStorage)';
 
     this.mountTriggerButtons();
     this.createPanelDom();
@@ -145,6 +147,32 @@ export class BatchListerUI {
 
     if (this.settings.autoOpenOnInventory) {
       this.openPanel();
+    }
+
+    // Hydrate persisted settings & disk history from Millennium Lua backend in the background
+    void this.hydrateBackendState();
+  }
+
+  private async hydrateBackendState(): Promise<void> {
+    try {
+      const [settings, history, storagePath] = await Promise.all([
+        loadSettings(),
+        loadListingHistory(),
+        getHistoryStoragePath(),
+      ]);
+      this.settings = settings;
+      this.historyRecords = history;
+      this.historyStoragePath = storagePath;
+      this.syncSettingsControls();
+      this.renderHistoryTabBadge();
+      if (this.activeView === 'history') {
+        this.renderHistoryView();
+      }
+      if (this.settings.autoOpenOnInventory && !this.isOpen) {
+        this.openPanel();
+      }
+    } catch {
+      // Non-fatal: localStorage fallback is already active
     }
   }
 
@@ -202,21 +230,32 @@ export class BatchListerUI {
       document.body.appendChild(fab);
     }
 
-    // 2. Inline toolbar button inside Steam's inventory filter bar when present
-    if (!document.getElementById('smbl-inline-btn')) {
+    // 2. Inline toolbar button inside Steam's inventory filter bar when present (with brief retry if rendered lazily)
+    const tryMountInline = (): boolean => {
+      if (document.getElementById('smbl-inline-btn')?.isConnected) return true;
       const target =
         document.querySelector('.filter_ctn') ||
         document.querySelector('.inventory_page_left .filter_control_ctn') ||
         document.querySelector('.inventory_links');
-      if (target) {
-        const btn = document.createElement('button');
-        btn.id = 'smbl-inline-btn';
-        btn.type = 'button';
-        btn.className = 'smbl-trigger-btn';
-        btn.textContent = '⚡ 批量上架助手';
-        btn.addEventListener('click', () => this.openPanel());
-        target.appendChild(btn);
-      }
+      if (!target) return false;
+      const btn = document.createElement('button');
+      btn.id = 'smbl-inline-btn';
+      btn.type = 'button';
+      btn.className = 'smbl-trigger-btn';
+      btn.textContent = '⚡ 批量上架助手';
+      btn.addEventListener('click', () => this.openPanel());
+      target.appendChild(btn);
+      return true;
+    };
+
+    if (!tryMountInline()) {
+      let tries = 0;
+      const timer = window.setInterval(() => {
+        tries += 1;
+        if (tryMountInline() || tries >= 25) {
+          window.clearInterval(timer);
+        }
+      }, 400);
     }
   }
 

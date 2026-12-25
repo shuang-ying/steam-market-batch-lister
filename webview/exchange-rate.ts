@@ -1,3 +1,4 @@
+import { withTimeout } from './dom-utils';
 import type { ExchangeRateInfo } from './types';
 
 const FX_CACHE_STORAGE_KEY = 'smbl_fx_daily_cache_v1';
@@ -91,7 +92,7 @@ async function fetchJsonText(url: string): Promise<string | null> {
   const g = globalThis as unknown as { backend?: MillenniumHttpBackend };
   if (g?.backend && typeof g.backend.http_get_text === 'function') {
     try {
-      const body = await g.backend.http_get_text(url);
+      const body = await withTimeout(g.backend.http_get_text(url), 5000);
       if (body && body.trim().startsWith('{')) {
         return body;
       }

@@ -1,3 +1,4 @@
+import { withTimeout } from './dom-utils';
 import { calculateBalanceRatio, centsToCnyYuan, formatCnyYuan } from './pricing';
 import type { ListingHistoryRecord, PricingStrategy, WalletFeeConfig } from './types';
 
@@ -120,11 +121,23 @@ export function createHistoryRecord(params: {
   };
 }
 
+export function loadListingHistorySync(): ListingHistoryRecord[] {
+  try {
+    const rawLocal = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (rawLocal) {
+      return sanitizeHistoryRecords(JSON.parse(rawLocal));
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
 export async function getHistoryStoragePath(): Promise<string> {
   const bridge = getHistoryBackend();
   if (bridge?.get_history_file_path) {
     try {
-      const p = await bridge.get_history_file_path();
+      const p = await withTimeout(bridge.get_history_file_path(), 2500);
       if (p) return p;
     } catch {
       // ignore
@@ -135,27 +148,18 @@ export async function getHistoryStoragePath(): Promise<string> {
 
 export async function loadListingHistory(): Promise<ListingHistoryRecord[]> {
   let backendRecords: ListingHistoryRecord[] = [];
-  let localRecords: ListingHistoryRecord[] = [];
+  const localRecords = loadListingHistorySync();
 
   const bridge = getHistoryBackend();
   if (bridge?.load_history_json) {
     try {
-      const raw = await bridge.load_history_json();
+      const raw = await withTimeout(bridge.load_history_json(), 2500);
       if (raw) {
         backendRecords = sanitizeHistoryRecords(JSON.parse(raw));
       }
     } catch {
       // ignore
     }
-  }
-
-  try {
-    const rawLocal = localStorage.getItem(HISTORY_STORAGE_KEY);
-    if (rawLocal) {
-      localRecords = sanitizeHistoryRecords(JSON.parse(rawLocal));
-    }
-  } catch {
-    // ignore
   }
 
   // Merge by record id (keeps newest & never loses records between disk and localStorage)
@@ -182,7 +186,7 @@ export async function saveListingHistory(records: ListingHistoryRecord[]): Promi
   const bridge = getHistoryBackend();
   if (bridge?.save_history_json) {
     try {
-      await bridge.save_history_json(serialized);
+      await withTimeout(bridge.save_history_json(serialized), 3000);
     } catch {
       // ignore IPC errors
     }

@@ -3,7 +3,7 @@ import { getActiveAppIdFromPage, resolveSteamPageContext } from './inventory';
 import { BatchListerUI } from './ui';
 
 const INVENTORY_URL_PATTERN =
-  /^https?:\/\/steamcommunity\.com\/(id\/[^/]+|profiles\/\d+)\/inventory\/?(?:[?#].*)?$/i;
+  /^https?:\/\/steamcommunity\.com\/(?:my|id\/[^/]+|profiles\/\d+)\/inventory(?:\/.*)?(?:[?#].*)?$/i;
 
 const MARKET_HOME_URL_PATTERN =
   /^https?:\/\/steamcommunity\.com\/market(?:\/(?:home|activelistings|mylistings|buyorders|history))?\/?(?:[?#].*)?$/i;
@@ -30,7 +30,9 @@ async function waitForSteamInventoryReady(timeoutMs = 15000): Promise<boolean> {
   while (Date.now() < deadline) {
     if (
       document.body &&
-      (getActiveAppIdFromPage() > 0 || document.getElementById('inventories'))
+      (getActiveAppIdFromPage() > 0 ||
+        document.getElementById('inventories') ||
+        document.querySelector('.filter_ctn'))
     ) {
       return true;
     }
@@ -60,31 +62,55 @@ async function waitForSteamMarketReady(timeoutMs = 12000): Promise<boolean> {
 
 let mountedLister: BatchListerUI | null = null;
 let mountedDelister: BatchDelistUI | null = null;
+let routeWatcherAttached = false;
 
-export default async function main(): Promise<void> {
-  if (isInventoryPage()) {
-    await waitForDomReady();
-    await waitForSteamInventoryReady();
+async function tryMountForCurrentRoute(): Promise<void> {
+  try {
+    if (isInventoryPage()) {
+      await waitForDomReady();
+      await waitForSteamInventoryReady();
 
-    const ctx = resolveSteamPageContext();
-    if (ctx.viewingOwnProfile === false) {
+      const ctx = resolveSteamPageContext(true);
+      if (ctx.viewingOwnProfile === false) {
+        return;
+      }
+
+      if (!mountedLister) {
+        mountedLister = new BatchListerUI();
+      }
+      await mountedLister.mount();
       return;
     }
 
-    if (!mountedLister) {
-      mountedLister = new BatchListerUI();
+    if (isMarketHomePage()) {
+      await waitForDomReady();
+      await waitForSteamMarketReady();
+
+      if (!mountedDelister) {
+        mountedDelister = new BatchDelistUI();
+      }
+      await mountedDelister.mount();
     }
-    await mountedLister.mount();
-    return;
+  } catch (err) {
+    console.error('[SMBL] mount failed:', err);
   }
+}
 
-  if (isMarketHomePage()) {
-    await waitForDomReady();
-    await waitForSteamMarketReady();
+export default async function main(): Promise<void> {
+  await tryMountForCurrentRoute();
 
-    if (!mountedDelister) {
-      mountedDelister = new BatchDelistUI();
-    }
-    await mountedDelister.mount();
+  // Also watch SPA navigations on steamcommunity.com so navigating from profile/market -> inventory mounts automatically
+  if (!routeWatcherAttached && /^https?:\/\/steamcommunity\.com\//i.test(window.location.href)) {
+    routeWatcherAttached = true;
+    let lastHref = window.location.href;
+    const onRouteChange = () => {
+      if (window.location.href !== lastHref) {
+        lastHref = window.location.href;
+        void tryMountForCurrentRoute();
+      }
+    };
+    window.addEventListener('popstate', onRouteChange);
+    const nav = (window as unknown as { navigation?: EventTarget }).navigation;
+    nav?.addEventListener?.('currententrychange', onRouteChange);
   }
 }
