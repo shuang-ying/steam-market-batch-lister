@@ -30,5 +30,8 @@ jobs:
       - name: Run unit tests
         run: npm test
 
+      - name: Build Millennium plugin (.star)
+        run: npm run build
+
       - name: Build userscript
         run: npm run build:userscript

@@ -37,6 +37,17 @@ export function sanitizeSettings(raw: unknown): PluginSettings {
       ? obj.customPriceMode
       : DEFAULT_SETTINGS.customPriceMode;
 
+  const repriceStrategy =
+    obj.repriceStrategy === 'lowest_sell_minus_1' ||
+    obj.repriceStrategy === 'lowest_sell' ||
+    obj.repriceStrategy === 'highest_buy' ||
+    obj.repriceStrategy === 'offset_current' ||
+    obj.repriceStrategy === 'percent_current' ||
+    obj.repriceStrategy === 'fixed_buyer' ||
+    obj.repriceStrategy === 'fixed_seller'
+      ? obj.repriceStrategy
+      : DEFAULT_SETTINGS.repriceStrategy;
+
   return {
     strategy,
     customPriceMode,
@@ -115,6 +126,20 @@ export function sanitizeSettings(raw: unknown): PluginSettings {
       typeof obj.autoOpenOnInventory === 'boolean'
         ? obj.autoOpenOnInventory
         : DEFAULT_SETTINGS.autoOpenOnInventory,
+    repriceStrategy,
+    repriceOffsetCents: clampInt(
+      obj.repriceOffsetCents,
+      -1000000,
+      1000000,
+      DEFAULT_SETTINGS.repriceOffsetCents,
+    ),
+    repricePercent: clampInt(obj.repricePercent, 1, 500, DEFAULT_SETTINGS.repricePercent),
+    repriceFixedCents: clampInt(
+      obj.repriceFixedCents,
+      1,
+      100000000,
+      DEFAULT_SETTINGS.repriceFixedCents,
+    ),
   };
 }
 

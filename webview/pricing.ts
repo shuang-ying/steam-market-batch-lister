@@ -575,18 +575,26 @@ export function parseSteamPriceToCents(priceStr: string | null | undefined): num
       majorMinorNumber = parseFloat(cleaned.replace(/\./g, '').replace(',', '.'));
     }
   } else if (lastComma !== -1) {
-    const afterComma = cleaned.slice(lastComma + 1);
-    if (afterComma.length === 2 || afterComma.length === 1) {
-      majorMinorNumber = parseFloat(cleaned.replace(',', '.'));
-    } else {
+    if (/^[1-9]\d{0,2}(,\d{3})+$/.test(cleaned)) {
       majorMinorNumber = parseFloat(cleaned.replace(/,/g, ''));
+    } else {
+      const afterComma = cleaned.slice(lastComma + 1);
+      if (afterComma.length === 2 || afterComma.length === 1) {
+        majorMinorNumber = parseFloat(cleaned.replace(',', '.'));
+      } else {
+        majorMinorNumber = parseFloat(cleaned.replace(/,/g, ''));
+      }
     }
   } else if (lastDot !== -1) {
-    const afterDot = cleaned.slice(lastDot + 1);
-    if (afterDot.length === 3 && cleaned.indexOf('.') === lastDot && cleaned.length > 4) {
+    if (/^[1-9]\d{0,2}(\.\d{3})+$/.test(cleaned)) {
       majorMinorNumber = parseFloat(cleaned.replace(/\./g, ''));
     } else {
-      majorMinorNumber = parseFloat(cleaned);
+      const afterDot = cleaned.slice(lastDot + 1);
+      if (afterDot.length === 3 && cleaned.indexOf('.') === lastDot && cleaned.length > 4) {
+        majorMinorNumber = parseFloat(cleaned.replace(/\./g, ''));
+      } else {
+        majorMinorNumber = parseFloat(cleaned);
+      }
     }
   } else {
     majorMinorNumber = parseFloat(cleaned);
@@ -709,6 +717,46 @@ export function calculateBalanceRatio(
   };
 }
 
+export function getBalanceRatioClass(
+  ratio: number | null | undefined,
+  emptyClass = 'smbl-muted',
+): string {
+  if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) {
+    return emptyClass;
+  }
+  if (ratio <= 0.72) return 'smbl-ratio-good';
+  if (ratio <= 0.85) return 'smbl-ratio-mid';
+  if (ratio <= 1.0) return 'smbl-ratio-warn';
+  return 'smbl-ratio-bad';
+}
+
+/**
+ * Evaluates whether a listing price exceeds the user's high-value threshold (`highValueThresholdCents`,
+ * configured in CNY minor units e.g. 10000 = ¥100.00).
+ * Converts non-CNY wallet prices via `fxRateToCny` so low-unit currencies (JPY/KRW/IDR/VND)
+ * do not falsely trigger red alerts on cheap items.
+ */
+export function isHighValueListing(
+  buyerPaysCents: number,
+  highValueThresholdCents: number,
+  wallet: WalletFeeConfig,
+  fxRateToCny: number | null,
+): boolean {
+  if (highValueThresholdCents <= 0 || !Number.isFinite(buyerPaysCents) || buyerPaysCents <= 0) {
+    return false;
+  }
+  if (wallet.currencyCode === 'CNY') {
+    return buyerPaysCents >= highValueThresholdCents;
+  }
+  if (fxRateToCny !== null && Number.isFinite(fxRateToCny) && fxRateToCny > 0) {
+    return Math.round(buyerPaysCents * fxRateToCny) >= highValueThresholdCents;
+  }
+  if (wallet.zeroDecimal) {
+    return false;
+  }
+  return buyerPaysCents >= highValueThresholdCents;
+}
+
 export function getCustomModeLabel(mode: CustomPriceMode): string {
   switch (mode) {
     case 'fixed_buyer':
@@ -761,6 +809,7 @@ export function resolveListingRepricePrice(
   params: {
     currentBuyerPerUnitCents: number;
     currentLowestCents: number | null;
+    currentHighestBuyCents?: number | null;
     currentQuote?: MarketPriceQuote | null;
     manualNewBuyerCents?: number | null;
     publisherFeePercent: number;
@@ -812,6 +861,17 @@ export function resolveListingRepricePrice(
       const target = Math.max(minBuyer, Math.floor(effectiveLowestCents) - step);
       return calculateSellerReceivesFromBuyerPays(
         target,
+        params.publisherFeePercent,
+        wallet,
+        forceWhole,
+      );
+    }
+    case 'highest_buy': {
+      const highestBuy =
+        params.currentHighestBuyCents ?? params.currentQuote?.highestBuyCents ?? null;
+      if (highestBuy === null || highestBuy <= 0) return null;
+      return calculateSellerReceivesFromBuyerPays(
+        Math.max(minBuyer, Math.floor(highestBuy)),
         params.publisherFeePercent,
         wallet,
         forceWhole,
@@ -882,6 +942,8 @@ export function getRepriceStrategyLabel(strategy: RepriceStrategy): string {
       return '现最低卖价 -0.01';
     case 'lowest_sell':
       return '跟随现最低卖价';
+    case 'highest_buy':
+      return '按最高求购秒出';
     case 'offset_current':
       return '按原价加减金额';
     case 'percent_current':

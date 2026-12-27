@@ -197,7 +197,7 @@ end
 function get_plugin_info()
     local ver = tostring(millennium.version() or "unknown"):gsub('"', '\\"')
     return string.format(
-        '{"name":"Steam Market Batch Lister","version":"1.5.3","millenniumVersion":"%s"}',
+        '{"name":"Steam Market Batch Lister","version":"1.6.0","millenniumVersion":"%s"}',
         ver
     )
 end

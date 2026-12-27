@@ -52,6 +52,14 @@ export interface PluginSettings {
   highValueThresholdCents: number;
   keepOneDuplicate: boolean;
   autoOpenOnInventory: boolean;
+  /** Persisted batch reprice strategy on market active listings */
+  repriceStrategy: RepriceStrategy;
+  /** Signed buyer-price offset in minor units for reprice `offset_current` */
+  repriceOffsetCents: number;
+  /** Percentage of current buyer price for reprice `percent_current` */
+  repricePercent: number;
+  /** Fixed target price in minor units for reprice `fixed_buyer` / `fixed_seller` */
+  repriceFixedCents: number;
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
@@ -79,6 +87,10 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   highValueThresholdCents: 10000,
   keepOneDuplicate: false,
   autoOpenOnInventory: false,
+  repriceStrategy: 'lowest_sell_minus_1',
+  repriceOffsetCents: -10,
+  repricePercent: 95,
+  repriceFixedCents: 100,
 };
 
 export interface WalletFeeConfig {
@@ -123,6 +135,8 @@ export interface InventoryAssetItem {
   publisherFeePercent: number;
   hasModifier: boolean;
   modifierHints: string[];
+  /** Extracted specific sticker / charm / gem / name-tag lines for hover inspection */
+  modifierDetails?: string[];
 }
 
 export interface SellOrderLevel {
@@ -178,6 +192,7 @@ export interface ItemGroup {
   publisherFeePercent: number;
   hasModifier: boolean;
   modifierHints: string[];
+  modifierDetails?: string[];
   assets: InventoryAssetItem[];
   /** Whether selected for batch listing */
   selected: boolean;
@@ -248,6 +263,7 @@ export type MarketListingStatus = 'active' | 'to_confirm' | 'on_hold';
 export type RepriceStrategy =
   | 'lowest_sell_minus_1'
   | 'lowest_sell'
+  | 'highest_buy'
   | 'offset_current'
   | 'percent_current'
   | 'fixed_buyer'

@@ -64,14 +64,30 @@ let mountedLister: BatchListerUI | null = null;
 let mountedDelister: BatchDelistUI | null = null;
 let routeWatcherAttached = false;
 
+function syncFloatingButtonVisibility(onInventory: boolean, onMarket: boolean): void {
+  const listerFab = document.getElementById('smbl-fab-btn');
+  if (listerFab) {
+    listerFab.style.display = onInventory ? '' : 'none';
+  }
+  const delistFab = document.getElementById('smbl-delist-fab');
+  if (delistFab) {
+    delistFab.style.display = onMarket ? '' : 'none';
+  }
+}
+
 async function tryMountForCurrentRoute(): Promise<void> {
   try {
-    if (isInventoryPage()) {
+    const onInventory = isInventoryPage();
+    const onMarket = !onInventory && isMarketHomePage();
+    syncFloatingButtonVisibility(onInventory, onMarket);
+
+    if (onInventory) {
       await waitForDomReady();
       await waitForSteamInventoryReady();
 
       const ctx = resolveSteamPageContext(true);
       if (ctx.viewingOwnProfile === false) {
+        syncFloatingButtonVisibility(false, false);
         return;
       }
 
@@ -79,10 +95,11 @@ async function tryMountForCurrentRoute(): Promise<void> {
         mountedLister = new BatchListerUI();
       }
       await mountedLister.mount();
+      syncFloatingButtonVisibility(true, false);
       return;
     }
 
-    if (isMarketHomePage()) {
+    if (onMarket) {
       await waitForDomReady();
       await waitForSteamMarketReady();
 
@@ -90,6 +107,7 @@ async function tryMountForCurrentRoute(): Promise<void> {
         mountedDelister = new BatchDelistUI();
       }
       await mountedDelister.mount();
+      syncFloatingButtonVisibility(false, true);
     }
   } catch (err) {
     console.error('[SMBL] mount failed:', err);
@@ -110,6 +128,7 @@ export default async function main(): Promise<void> {
       }
     };
     window.addEventListener('popstate', onRouteChange);
+    window.addEventListener('hashchange', onRouteChange);
     const nav = (window as unknown as { navigation?: EventTarget }).navigation;
     nav?.addEventListener?.('currententrychange', onRouteChange);
   }

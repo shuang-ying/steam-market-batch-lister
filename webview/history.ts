@@ -3,7 +3,82 @@ import { calculateBalanceRatio, centsToCnyYuan, formatCnyYuan } from './pricing'
 import type { ListingHistoryRecord, PricingStrategy, WalletFeeConfig } from './types';
 
 const HISTORY_STORAGE_KEY = 'smbl_listing_history_v1';
+const HISTORY_TOMBSTONES_KEY = 'smbl_listing_history_deleted_v1';
 const MAX_HISTORY_RECORDS = 5000;
+const MAX_DELETED_TOMBSTONES = 500;
+
+interface HistoryTombstones {
+  clearedBeforeTs: number;
+  deletedIds: string[];
+}
+
+function loadHistoryTombstones(): HistoryTombstones {
+  if (typeof localStorage === 'undefined') {
+    return { clearedBeforeTs: 0, deletedIds: [] };
+  }
+  try {
+    const raw = localStorage.getItem(HISTORY_TOMBSTONES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<HistoryTombstones>;
+      return {
+        clearedBeforeTs:
+          typeof parsed.clearedBeforeTs === 'number' && Number.isFinite(parsed.clearedBeforeTs)
+            ? parsed.clearedBeforeTs
+            : 0,
+        deletedIds: Array.isArray(parsed.deletedIds)
+          ? parsed.deletedIds.filter((x): x is string => typeof x === 'string').slice(-MAX_DELETED_TOMBSTONES)
+          : [],
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { clearedBeforeTs: 0, deletedIds: [] };
+}
+
+function saveHistoryTombstones(tombstones: HistoryTombstones): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(
+      HISTORY_TOMBSTONES_KEY,
+      JSON.stringify({
+        clearedBeforeTs: tombstones.clearedBeforeTs,
+        deletedIds: tombstones.deletedIds.slice(-MAX_DELETED_TOMBSTONES),
+      }),
+    );
+  } catch {
+    // ignore
+  }
+}
+
+export function recordHistoryDeletion(recordId: string): void {
+  if (!recordId) return;
+  const tomb = loadHistoryTombstones();
+  if (!tomb.deletedIds.includes(recordId)) {
+    tomb.deletedIds.push(recordId);
+    saveHistoryTombstones(tomb);
+  }
+}
+
+export function recordHistoryClear(nowTs: number = Date.now()): void {
+  saveHistoryTombstones({
+    clearedBeforeTs: nowTs,
+    deletedIds: [],
+  });
+}
+
+export function filterTombstonedRecords(
+  records: ListingHistoryRecord[],
+  tombstones: HistoryTombstones = loadHistoryTombstones(),
+): ListingHistoryRecord[] {
+  if (tombstones.clearedBeforeTs <= 0 && tombstones.deletedIds.length === 0) {
+    return records;
+  }
+  const deletedSet = new Set(tombstones.deletedIds);
+  return records.filter(
+    (r) => r.timestamp > tombstones.clearedBeforeTs && !deletedSet.has(r.id),
+  );
+}
 
 interface MillenniumHistoryBackend {
   load_history_json?: () => Promise<string>;
@@ -149,6 +224,7 @@ export async function getHistoryStoragePath(): Promise<string> {
 export async function loadListingHistory(): Promise<ListingHistoryRecord[]> {
   let backendRecords: ListingHistoryRecord[] = [];
   const localRecords = loadListingHistorySync();
+  const tombstones = loadHistoryTombstones();
 
   const bridge = getHistoryBackend();
   if (bridge?.load_history_json) {
@@ -162,13 +238,19 @@ export async function loadListingHistory(): Promise<ListingHistoryRecord[]> {
     }
   }
 
-  // Merge by record id (keeps newest & never loses records between disk and localStorage)
+  // Merge by record id (keeps newest & never loses records between disk and localStorage),
+  // while filtering out user-deleted / cleared records via local tombstones so deleted rows never resurrect.
   const mergedMap = new Map<string, ListingHistoryRecord>();
   for (const r of localRecords) mergedMap.set(r.id, r);
   for (const r of backendRecords) mergedMap.set(r.id, r);
-  const merged = Array.from(mergedMap.values())
+  const rawMergedCount = mergedMap.size;
+  const merged = filterTombstonedRecords(Array.from(mergedMap.values()), tombstones)
     .sort((a, b) => b.timestamp - a.timestamp)
     .slice(0, MAX_HISTORY_RECORDS);
+
+  if (merged.length < rawMergedCount && bridge?.save_history_json) {
+    void withTimeout(bridge.save_history_json(JSON.stringify(merged)), 3000).catch(() => {});
+  }
 
   return merged;
 }

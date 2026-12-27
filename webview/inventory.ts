@@ -73,6 +73,7 @@ export interface SteamPageWindow extends Window {
   g_ActiveInventory?: SteamInventoryObject;
   g_sessionID?: string;
   g_steamID?: string;
+  g_strLanguage?: string;
   g_bViewingOwnProfile?: boolean;
   g_rgWalletInfo?: Record<string, unknown>;
   g_rgAppContextData?: Record<string, SteamAppContextEntry>;
@@ -88,7 +89,33 @@ export interface ResolvedSteamPageContext {
 }
 
 export function getSteamWindow(): SteamPageWindow {
+  const g = globalThis as unknown as { unsafeWindow?: SteamPageWindow };
+  if (g?.unsafeWindow && typeof g.unsafeWindow === 'object') {
+    return g.unsafeWindow;
+  }
   return window as unknown as SteamPageWindow;
+}
+
+export function resolveSteamLanguage(): string {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return 'schinese';
+  }
+  const win = getSteamWindow();
+  if (typeof win.g_strLanguage === 'string' && /^[a-z_]+$/i.test(win.g_strLanguage.trim())) {
+    return win.g_strLanguage.trim();
+  }
+  const cookieMatch = (document.cookie || '').match(/(?:^|;\s*)Steam_Language=([a-z_]+)/i);
+  if (cookieMatch) {
+    return cookieMatch[1];
+  }
+  const scripts = document.querySelectorAll('script:not([src])');
+  for (let i = 0; i < scripts.length; i += 1) {
+    const txt = scripts[i].textContent || '';
+    if (!txt.includes('g_strLanguage')) continue;
+    const m = txt.match(/\bg_strLanguage\s*=\s*["']([a-z_]+)["']/i);
+    if (m) return m[1];
+  }
+  return 'schinese';
 }
 
 /**
@@ -360,6 +387,76 @@ export function detectItemModifiers(
   return Array.from(hints);
 }
 
+function stripModifierHtml(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, ' / ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Extracts specific human-readable modifier lines (e.g. exact sticker/charm/gem names or custom name tag)
+ * from an item description so users can inspect them directly in the badge tooltip.
+ */
+export function extractItemModifierDetails(
+  appid: number,
+  description: SteamItemDescription | undefined,
+): string[] {
+  if (!description) return [];
+  const details: string[] = [];
+  const seen = new Set<string>();
+  const pushDetail = (raw: string) => {
+    const cleaned = stripModifierHtml(raw);
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    details.push(cleaned.length > 140 ? `${cleaned.slice(0, 137)}...` : cleaned);
+  };
+
+  if (Array.isArray(description.fraudwarnings)) {
+    for (const warning of description.fraudwarnings) {
+      if (warning && warning.trim()) {
+        pushDetail(warning);
+      }
+    }
+  }
+
+  const descLines = Array.isArray(description.descriptions) ? description.descriptions : [];
+  for (const line of descLines) {
+    const val = line?.value || '';
+    if (!val) continue;
+    if (appid === 730) {
+      if (
+        val.includes('sticker_info') ||
+        val.includes('keychain_info') ||
+        /印花[:：]|Sticker:|挂件[:：]|Charm:|布章[:：]|Patch:/i.test(val)
+      ) {
+        pushDetail(val);
+      }
+    } else if (appid === 570) {
+      if (
+        /镶嵌|动能宝石|棱彩宝石|虚灵宝石|亲笔签名|Ethereal|Prismatic|Kinetic|Inscribed Gem|Autograph/i.test(
+          val,
+        )
+      ) {
+        pushDetail(val);
+      }
+    } else if (appid === 440) {
+      if (/Halloween:|万圣节|Strange Part|奇异部件|Killstreak|连杀|Painted:|已涂色/i.test(val)) {
+        pushDetail(val);
+      }
+    }
+  }
+
+  return details;
+}
+
 export function buildSteamIconUrl(iconPath?: string): string {
   if (!iconPath) {
     return '';
@@ -396,6 +493,7 @@ function buildAssetItem(
     : wallet.publisherFeePercentDefault;
 
   const modifierHints = detectItemModifiers(appid, desc);
+  const modifierDetails = modifierHints.length > 0 ? extractItemModifierDetails(appid, desc) : [];
   const amount = Math.max(1, parseInt(String(raw.amount ?? '1'), 10) || 1);
 
   return {
@@ -414,6 +512,7 @@ function buildAssetItem(
     publisherFeePercent,
     hasModifier: modifierHints.length > 0,
     modifierHints,
+    modifierDetails,
   };
 }
 
@@ -527,6 +626,14 @@ export function extractMarketableAssetsFromApiPage(
   return { assets, totalScanned };
 }
 
+export function getGroupTotalUnits(group: Pick<ItemGroup, 'assets'>): number {
+  let total = 0;
+  for (const a of group.assets) {
+    total += Math.max(1, a.amount || 1);
+  }
+  return total;
+}
+
 /**
  * Group identical marketable assets by appid + contextid + marketHashName.
  * Items with special modifications (stickers, charms, name tags, gems, spells) are isolated
@@ -558,6 +665,7 @@ export function groupInventoryAssets(
         publisherFeePercent: asset.publisherFeePercent,
         hasModifier: asset.hasModifier,
         modifierHints: [...asset.modifierHints],
+        modifierDetails: asset.modifierDetails ? [...asset.modifierDetails] : [],
         assets: [],
         selected: false,
         quantityToSell: 1,
@@ -575,18 +683,21 @@ export function groupInventoryAssets(
   const groups = Array.from(map.values());
 
   for (const group of groups) {
+    const totalUnits = getGroupTotalUnits(group);
     const maxSellable = options?.keepOneDuplicate
-      ? Math.max(0, group.assets.length - 1)
-      : group.assets.length;
-    group.quantityToSell = Math.max(1, maxSellable || group.assets.length);
+      ? Math.max(0, totalUnits - 1)
+      : totalUnits;
+    group.quantityToSell = Math.max(1, maxSellable || totalUnits);
   }
 
   groups.sort((a, b) => {
     if (a.hasModifier !== b.hasModifier) {
       return a.hasModifier ? 1 : -1;
     }
-    if (b.assets.length !== a.assets.length) {
-      return b.assets.length - a.assets.length;
+    const totalA = getGroupTotalUnits(a);
+    const totalB = getGroupTotalUnits(b);
+    if (totalB !== totalA) {
+      return totalB - totalA;
     }
     return a.displayName.localeCompare(b.displayName, 'zh-CN');
   });
@@ -683,7 +794,7 @@ async function fetchInventoryViaApi(
     while (pageCount < maxPages) {
       pageCount += 1;
       const params = new URLSearchParams({
-        l: 'schinese',
+        l: resolveSteamLanguage(),
         count: '2000',
       });
       if (startAssetId) {

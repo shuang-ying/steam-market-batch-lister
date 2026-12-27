@@ -16,6 +16,8 @@
     "esModuleInterop": true,
     "noImplicitReturns": true,
     "allowSyntheticDefaultImports": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
     "baseUrl": ".",
@@ -32,6 +34,7 @@
   "include": [
     "frontend/**/*",
     "webview/**/*",
+    "tests/**/*",
     ".millennium/**/*.d.ts"
   ],
   "exclude": [

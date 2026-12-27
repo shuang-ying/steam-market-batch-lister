@@ -18,7 +18,7 @@
 
 ### 1. 全库存扫描与智能分组
 - **多游戏原生支持**：置顶快捷切换 **CS2 (`730`)**、**Dota 2 (`570`)**、**TF2 (`440`)**、**Steam 通用库存 (`753/6`，集换式卡牌 / 表情 / 背景 / 补充包)**，同时自动兼容库存中其他所有支持社区市场的游戏。
-- **突破分页限制**：自动加载完整库存并过滤不可出售物品，同类物品自动按数量聚合，支持搜索筛选、全选、仅选重复、反选以及指定上架数量。
+- **突破分页限制**：自动加载完整库存并过滤不可出售物品，同类物品自动按数量聚合（兼容单 AssetID 堆叠数量），支持关键词搜索、快捷分类筛选（全部 / 大宗 / 已查价 / 含修饰 / 已填成本）、多维排序（单价 / 整组总价 / 余额率 / 求购贴近度 / 名称）、全选、仅选重复、反选以及指定上架数量。
 - **隔离上下文全兼容**：同时支持主世界 `g_ActiveInventory` 与 Millennium 隔离 WebKit 环境下的 Steam 同源库存接口，开箱即用。
 
 ### 2. 四大定价策略 + 精准手续费反算
@@ -35,7 +35,7 @@
 - **🛡 防压价检测与卖单深度**：直接解析 Steam 官方挂单簿卖单深度，自动识别前排少量低价砸盘单（默认 `≤ 3 件` 且低 `≥ 5%`），列表标出 `疑似压价` 徽章与主力参考档，鼠标悬停最低卖价可查看前 5 档挂单分布，并支持开启 **「防压价跳过」** 自动按主力档定价（非大宗饰品自动降级对比 24h 中位价提醒）。
 - **📜 本地持久化上架记录**：每次通过插件成功上架的物品均自动落盘保存当时的完整数据（时间、游戏、物品、策略、原币种及折合人民币标价/实收、当时汇率、成本价与余额率），支持在「上架记录」页按游戏/时间/关键词检索、统计累计实收与综合余额率，并支持一键导出 Excel 兼容的 CSV 账单。
 - **📊 展开式出售 / 购买前 10 档盘口价格表**：在批量上架列表中点击任意物品的 `▶` 按钮或「最低卖价」，即可展开双栏 **出售 / 购买价格 × 数量深度表**（高亮标出疑似压价档与主力档），点击任意价位或底部快捷定价按钮（秒出 / 低一档 / 最低卖 / 主力档）即可一键填价。
-- **✏ 市场「我的出售挂单」同类合并批量改价 & 批量下架**：进入 Steam 社区市场首页或「我的上架物品」页（`/market/activelistings`）点击 **「⚡ 批量改价 / 下架」**，同类挂单自动堆叠合并，可像上架一样直接选择 **操作个数（`1~N`）** 并支持 `▶` 展开单条明细。支持 **6 种批量改价策略**（现最低卖价 -0.01 抢排第一、跟随现最低卖价、按原价加减偏移、按原价百分比、统一固定标价/实收）与手动微调，直接调用 Steam 官方原地改价接口（`UpdateSellListingPrice`，无需下架重挂），同时支持一键撤销待确认改价、按高于现价自动对齐滞销个数与批量下架，内置异常低价警告、拟真随机延迟、分批休眠与限流/冷却熔断保护。
+- **✏ 市场「我的出售挂单」同类合并批量改价 & 批量下架**：进入 Steam 社区市场首页或「我的上架物品」页（`/market/activelistings`）点击 **「⚡ 批量改价 / 下架」**，同类挂单自动堆叠合并，可像上架一样直接选择 **操作个数（`1~N`）** 并支持 `▶` 展开单条明细。支持 **7 种批量改价策略**（现最低卖价 -0.01 抢排第一、跟随现最低卖价、按最高求购秒出、按原价加减偏移、按原价百分比、统一固定标价/实收）与手动微调，直接调用 Steam 官方原地改价接口（`UpdateSellListingPrice`，无需下架重挂），同时支持防压价跳过、一键撤销待确认改价、按高于现价自动对齐滞销个数与批量下架，内置异常低价警告、拟真随机延迟、分批休眠与限流/冷却熔断保护。
 
 ### 3. 🛡 安全防护与拟真防风控
 - **类人随机节奏（默认开启）**：采用三角分布随机延迟（默认 `2.2s ~ 5.2s`）+ 偶尔自然微停顿 + 查价抖动，避免固定周期请求特征。
@@ -113,25 +113,36 @@ npm run build:userscript
 
 ```text
 ├── backend/
-│   └── main.lua             # Millennium Lua 后端（配置持久化与 RPC）
+│   └── main.lua                  # Millennium Lua 后端（原子配置/历史持久化与白名单汇率 HTTP 桥接）
 ├── frontend/
-│   └── index.tsx            # Millennium 原生设置页（React / TSX）
+│   └── index.tsx                 # Millennium 原生设置页（React / TSX）
 ├── webview/
-│   ├── preload.ts           # WebKit 注入入口（匹配 Steam 库存页）
-│   ├── inventory.ts         # 库存读取、隔离上下文解析、修饰识别与分组
-│   ├── market-api.ts        # Steam 市场查价（挂单簿/概览缓存）与上架接口
-│   ├── pricing.ts           # Steam 手续费正反算、四大定价策略与多币种解析
-│   ├── pacing.ts            # 拟真随机延迟、分批休眠、异常低价检测与 multisell URL
-│   ├── settings.ts          # 跨后端/本地配置同步
-│   ├── styles.ts            # 作用域隔离的 Steam 深色主题样式
-│   └── ui.ts                # 批量上架工作台界面与任务调度器
+│   ├── preload.ts                # WebKit / 油猴注入入口与 SPA 路由监听
+│   ├── types.ts                  # 全局数据结构与默认配置定义
+│   ├── dom-utils.ts              # HTML 转义、防抖、样式注入与 FFI 超时保护
+│   ├── settings.ts               # 跨 Lua 后端与 localStorage 的配置校验与同步
+│   ├── pricing.ts                # Steam 手续费正反算、防压价分析、多币种解析与定价策略
+│   ├── pacing.ts                 # 拟真随机延迟、分批休眠、异常低价检测与 multisell URL
+│   ├── exchange-rate.ts          # 每日汇率三级兜底（Lua / GM_xmlhttpRequest / fetch）与成本记忆
+│   ├── inventory.ts              # 库存读取、隔离上下文解析、印花/宝石详情提取与智能分组
+│   ├── market-api.ts             # Steam 2026 SSR / 旧版查价、sessionStorage 盘口缓存、上架/改价/下架接口
+│   ├── history.ts                # 本地上架历史记录、删除墓碑保护与防公式注入 CSV 导出
+│   ├── history-view.ts           # 「📜 上架记录」检索、汇总与分页视图控制器
+│   ├── task-runner.ts            # 共享异步任务队列（暂停/取消/429 熔断/分批休眠/缓存零延迟跳过）
+│   ├── log-panel.ts              # O(1) 增量节点追加运行日志面板
+│   ├── styles.ts                 # 作用域隔离的 Steam 深色主题样式 (.smbl-*)
+│   ├── ui.ts                     # 库存批量上架工作台界面
+│   └── delist-ui.ts              # 市场我的出售挂单批量改价与批量下架工作台界面
 ├── scripts/
-│   ├── build-userscript.mjs # 同源构建 Tampermonkey 油猴脚本
-│   ├── install-millennium.ps1 # Windows 自动安装脚本
-│   └── run-tests.mjs        # 单元测试运行器
+│   ├── build-userscript.mjs      # 同源构建 Tampermonkey / Violentmonkey 油猴脚本
+│   ├── check-version-sync.mjs    # 跨 package.json / millennium.toml / main.lua 版本一致性校验
+│   ├── extract-release-notes.mjs # 自动提取 CHANGELOG 生成 GitHub Release 说明
+│   ├── install-millennium.ps1    # Windows 本机 Steam 自动安装脚本
+│   └── run-tests.mjs             # 基于 esbuild + node:test 的单元测试运行器
 ├── tests/
-│   └── pricing.test.ts      # 单元测试（手续费/策略/币种/隔离解析/防风控）
-└── millennium.toml          # Millennium v3 插件配置
+│   ├── pricing.test.ts           # 核心单测（手续费/策略/币种/隔离解析/防风控/SSR 协议）
+│   └── optimizations.test.ts     # 安全与进阶单测（CSV 防注入/多千分位/跨币种阈值/任务调度/墓碑同步）
+└── millennium.toml               # Millennium v3 插件配置
 ```
 
 ### 常用命令

@@ -919,4 +919,41 @@ export const PLUGIN_STYLES = `
 .smbl-sub-row.smbl-sub-excluded {
   opacity: 0.6;
 }
+
+/* ===== Quick Filter Pills & Fee Quantization Hint ===== */
+.smbl-filter-pills {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #355069;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.smbl-pill {
+  padding: 5px 9px;
+  border: none;
+  border-right: 1px solid #355069;
+  background: #152230;
+  color: #9bb2c5;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.smbl-pill:last-child {
+  border-right: none;
+}
+.smbl-pill:hover {
+  color: #ffffff;
+  background: #1f3347;
+}
+.smbl-pill.smbl-active {
+  background: #285175;
+  color: #ffffff;
+  font-weight: 700;
+}
+.smbl-fee-snap-hint {
+  font-size: 10.5px;
+  color: #fbbf24;
+  margin-top: 2px;
+  white-space: nowrap;
+}
 `;

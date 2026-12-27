@@ -1,4 +1,4 @@
-import { buildSteamIconUrl } from './inventory';
+import { buildSteamIconUrl, resolveSteamLanguage } from './inventory';
 import {
   parseCompactOrderBook,
   parseSellOrderGraph,
@@ -15,7 +15,9 @@ import {
 } from './types';
 
 const NAMEID_STORAGE_KEY = 'smbl_item_nameid_cache_v1';
+const QUOTE_SESSION_STORAGE_KEY = 'smbl_quote_cache_v1';
 const MAX_NAMEID_CACHE_ENTRIES = 5000;
+const MAX_SESSION_QUOTE_ENTRIES = 600;
 const QUOTE_CACHE_TTL_MS = 3 * 60 * 1000;
 
 interface NameIdCacheMap {
@@ -23,7 +25,86 @@ interface NameIdCacheMap {
 }
 
 const memoryQuoteCache = new Map<string, MarketPriceQuote>();
+let sessionQuoteHydrated = false;
+let sessionQuoteSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let memoryNameIdCache: NameIdCacheMap | null = null;
+
+function ensureSessionQuoteCacheHydrated(): void {
+  if (sessionQuoteHydrated) return;
+  sessionQuoteHydrated = true;
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    const raw = sessionStorage.getItem(QUOTE_SESSION_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, MarketPriceQuote> | null;
+    if (!parsed || typeof parsed !== 'object') return;
+    const now = Date.now();
+    for (const [k, q] of Object.entries(parsed)) {
+      if (
+        q &&
+        typeof q === 'object' &&
+        typeof q.fetchedAt === 'number' &&
+        now - q.fetchedAt < QUOTE_CACHE_TTL_MS &&
+        !memoryQuoteCache.has(k)
+      ) {
+        memoryQuoteCache.set(k, q);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function scheduleSessionQuotePersist(): void {
+  if (typeof sessionStorage === 'undefined' || sessionQuoteSaveTimer !== null) return;
+  sessionQuoteSaveTimer = setTimeout(() => {
+    sessionQuoteSaveTimer = null;
+    try {
+      const now = Date.now();
+      const entries = Array.from(memoryQuoteCache.entries())
+        .filter(([, q]) => now - q.fetchedAt < QUOTE_CACHE_TTL_MS)
+        .slice(-MAX_SESSION_QUOTE_ENTRIES);
+      const obj: Record<string, MarketPriceQuote> = {};
+      for (const [k, q] of entries) {
+        obj[k] = q;
+      }
+      sessionStorage.setItem(QUOTE_SESSION_STORAGE_KEY, JSON.stringify(obj));
+    } catch {
+      // ignore quota errors
+    }
+  }, 500);
+}
+
+function storeMarketQuoteCache(quoteKey: string, quote: MarketPriceQuote): void {
+  ensureSessionQuoteCacheHydrated();
+  memoryQuoteCache.set(quoteKey, quote);
+  if (memoryQuoteCache.size > MAX_SESSION_QUOTE_ENTRIES) {
+    const firstKey = memoryQuoteCache.keys().next().value;
+    if (firstKey !== undefined) {
+      memoryQuoteCache.delete(firstKey);
+    }
+  }
+  scheduleSessionQuotePersist();
+}
+
+export function getCachedMarketQuote(
+  appid: number,
+  marketHashName: string,
+  wallet: WalletFeeConfig,
+  includeBuyOrder = true,
+): MarketPriceQuote | null {
+  ensureSessionQuoteCacheHydrated();
+  const quoteKey = `${wallet.currency}:${appid}:${marketHashName}`;
+  const cached = memoryQuoteCache.get(quoteKey);
+  if (
+    cached &&
+    Date.now() - cached.fetchedAt < QUOTE_CACHE_TTL_MS &&
+    (!includeBuyOrder || cached.source !== 'overview')
+  ) {
+    return cached;
+  }
+  return null;
+}
 
 function loadNameIdCache(): NameIdCacheMap {
   if (memoryNameIdCache) return memoryNameIdCache;
@@ -77,6 +158,17 @@ export class SteamRateLimitError extends Error {
 
 export function clearMemoryQuoteCache(): void {
   memoryQuoteCache.clear();
+  if (sessionQuoteSaveTimer !== null) {
+    clearTimeout(sessionQuoteSaveTimer);
+    sessionQuoteSaveTimer = null;
+  }
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      sessionStorage.removeItem(QUOTE_SESSION_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
@@ -86,12 +178,12 @@ export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> 
       reject(new DOMException('Aborted', 'AbortError'));
       return;
     }
-    const timer = window.setTimeout(() => {
+    const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
     const onAbort = () => {
-      window.clearTimeout(timer);
+      clearTimeout(timer);
       reject(new DOMException('Aborted', 'AbortError'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -257,7 +349,7 @@ async function fetchOrderHistogram(
 }> {
   const params = new URLSearchParams({
     country: wallet.country,
-    language: 'schinese',
+    language: resolveSteamLanguage(),
     currency: String(wallet.currency),
     item_nameid: itemNameId,
     two_factor: '0',
@@ -318,6 +410,7 @@ export function parseSsrOrderBookPayload(
   raw: RawSteamSsrOrderBookResponse | null | undefined,
 ): {
   ok: boolean;
+  hasExplicitOrderBook: boolean;
   eCurrency: number | null;
   lowestSellCents: number | null;
   highestBuyCents: number | null;
@@ -328,6 +421,7 @@ export function parseSsrOrderBookPayload(
   if (!book || typeof book !== 'object') {
     return {
       ok: false,
+      hasExplicitOrderBook: false,
       eCurrency: null,
       lowestSellCents: null,
       highestBuyCents: null,
@@ -338,6 +432,11 @@ export function parseSsrOrderBookPayload(
 
   const sellOrderLevels = parseCompactOrderBook(book.rgCompactSellOrders, 10);
   const buyOrderLevels = parseCompactOrderBook(book.rgCompactBuyOrders, 10);
+  const hasExplicitOrderBook =
+    Array.isArray(book.rgCompactSellOrders) ||
+    Array.isArray(book.rgCompactBuyOrders) ||
+    book.cSellOrders === 0 ||
+    book.cBuyOrders === 0;
 
   const rawMinSell = Number(book.amtMinSellOrder ?? 0);
   const rawMaxBuy = Number(book.amtMaxBuyOrder ?? 0);
@@ -356,6 +455,7 @@ export function parseSsrOrderBookPayload(
 
   return {
     ok: true,
+    hasExplicitOrderBook,
     eCurrency,
     lowestSellCents,
     highestBuyCents,
@@ -409,15 +509,11 @@ export async function fetchMarketQuote(
   options: FetchQuoteOptions,
 ): Promise<MarketPriceQuote> {
   const quoteKey = `${wallet.currency}:${appid}:${marketHashName}`;
-  const cached = memoryQuoteCache.get(quoteKey);
-
-  if (
-    cached &&
-    !options.forceRefresh &&
-    Date.now() - cached.fetchedAt < QUOTE_CACHE_TTL_MS &&
-    (!options.includeBuyOrder || cached.source !== 'overview')
-  ) {
-    return cached;
+  if (!options.forceRefresh) {
+    const cached = getCachedMarketQuote(appid, marketHashName, wallet, options.includeBuyOrder);
+    if (cached) {
+      return cached;
+    }
   }
 
   // 1. Primary: Steam 2026 SSR 1-call `/market/orderbook?q=Load`
@@ -426,7 +522,11 @@ export async function fetchMarketQuote(
     const currencyMatches =
       !wallet.walletDetected || !ob.eCurrency || ob.eCurrency === wallet.currency;
 
-    if (ob.ok && currencyMatches && (ob.lowestSellCents !== null || ob.highestBuyCents !== null)) {
+    if (
+      ob.ok &&
+      currencyMatches &&
+      (ob.lowestSellCents !== null || ob.highestBuyCents !== null || ob.hasExplicitOrderBook)
+    ) {
       const quote: MarketPriceQuote = {
         lowestSellCents: ob.lowestSellCents,
         highestBuyCents: ob.highestBuyCents,
@@ -436,7 +536,7 @@ export async function fetchMarketQuote(
         source: 'histogram',
         fetchedAt: Date.now(),
       };
-      memoryQuoteCache.set(quoteKey, quote);
+      storeMarketQuoteCache(quoteKey, quote);
       return quote;
     }
   } catch (err) {
@@ -504,7 +604,7 @@ export async function fetchMarketQuote(
     };
   }
 
-  memoryQuoteCache.set(quoteKey, quote);
+  storeMarketQuoteCache(quoteKey, quote);
   return quote;
 }
 
@@ -954,6 +1054,16 @@ export function parseSsrMyListingsResponse(
       currentLowestCents = Math.round(Number(entry.market_low));
     }
 
+    const rawMarketFee = desc.market_fee ?? asset.market_fee;
+    const parsedMarketFee =
+      rawMarketFee !== undefined && rawMarketFee !== null && String(rawMarketFee) !== ''
+        ? parseFloat(String(rawMarketFee))
+        : NaN;
+    const publisherFeePercent =
+      Number.isFinite(parsedMarketFee) && parsedMarketFee >= 0 && parsedMarketFee <= 1
+        ? parsedMarketFee
+        : undefined;
+
     items.push({
       listingid,
       status: effectiveStatus,
@@ -981,6 +1091,7 @@ export function parseSsrMyListingsResponse(
       feeCents,
       buyerPaysCents,
       buyerPerUnitCents,
+      publisherFeePercent,
       currencyId,
       rawCurrencyId,
       timeCreated: Math.max(0, parseSafeInt(core.time_created)),
@@ -1021,6 +1132,7 @@ export interface RawSteamListingAsset {
   icon_url?: string;
   icon_url_large?: string;
   name_color?: string;
+  market_fee?: string | number;
 }
 
 export interface RawSteamMyListingEntry {

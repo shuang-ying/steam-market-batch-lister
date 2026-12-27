@@ -17,6 +17,17 @@ interface MillenniumHttpBackend {
   http_get_text?: (url: string) => Promise<string>;
 }
 
+interface UserscriptGmXhrDetails {
+  method: 'GET';
+  url: string;
+  timeout?: number;
+  onload?: (res: { status: number; responseText?: string }) => void;
+  onerror?: (err: unknown) => void;
+  ontimeout?: () => void;
+}
+
+type UserscriptGmXhr = (details: UserscriptGmXhrDetails) => void;
+
 /**
  * Returns local calendar date key in YYYY-MM-DD format for daily FX rate caching.
  */
@@ -88,11 +99,45 @@ export function getLastKnownRate(currencyCode: string): ExchangeRateInfo | null 
 }
 
 async function fetchJsonText(url: string): Promise<string | null> {
-  // Prefer Millennium Lua backend HTTP (bypasses Steam page CSP/CORS completely)
-  const g = globalThis as unknown as { backend?: MillenniumHttpBackend };
+  // 1. Prefer Millennium Lua backend HTTP (bypasses Steam page CSP/CORS completely)
+  const g = globalThis as unknown as {
+    backend?: MillenniumHttpBackend;
+    GM_xmlhttpRequest?: UserscriptGmXhr;
+  };
   if (g?.backend && typeof g.backend.http_get_text === 'function') {
     try {
       const body = await withTimeout(g.backend.http_get_text(url), 5000);
+      if (body && body.trim().startsWith('{')) {
+        return body;
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // 2. Userscript GM_xmlhttpRequest bridge (bypasses Steam connect-src CSP in Tampermonkey/Violentmonkey)
+  if (typeof g?.GM_xmlhttpRequest === 'function') {
+    const gmXhr = g.GM_xmlhttpRequest;
+    try {
+      const body = await withTimeout(
+        new Promise<string>((resolve, reject) => {
+          gmXhr({
+            method: 'GET',
+            url,
+            timeout: 5000,
+            onload: (res) => {
+              if (res.status >= 200 && res.status < 300 && typeof res.responseText === 'string') {
+                resolve(res.responseText);
+              } else {
+                reject(new Error(`GM_xmlhttpRequest HTTP ${res.status}`));
+              }
+            },
+            onerror: (err) => reject(err),
+            ontimeout: () => reject(new Error('GM_xmlhttpRequest timeout')),
+          });
+        }),
+        5500,
+      );
       if (body && body.trim().startsWith('{')) {
         return body;
       }

@@ -1,35 +1,34 @@
-import { debounce, escapeHtml, injectPluginStyles, nowTimeStr } from './dom-utils';
+import { debounce, escapeHtml, injectPluginStyles } from './dom-utils';
 import {
   fetchDailyExchangeRateToCny,
   getSavedCostPriceCny,
   saveCostPriceCny,
 } from './exchange-rate';
 import {
-  buildHistoryCsv,
-  computeHistoryStats,
   createHistoryRecord,
-  formatHistoryDateTime,
-  formatRecordCents,
+  filterTombstonedRecords,
   getHistoryStoragePath,
   loadListingHistory,
   loadListingHistorySync,
   saveListingHistory,
 } from './history';
+import { ListingHistoryView } from './history-view';
 import {
   getActiveAppIdFromPage,
   getAvailableGameTabs,
+  getGroupTotalUnits,
   groupInventoryAssets,
   loadActiveSteamInventory,
   resolveSteamPageContext,
   switchInventoryTab,
   type DetectedGameTab,
 } from './inventory';
+import { LogPanelController, type LogLevel } from './log-panel';
 import {
   clearMemoryQuoteCache,
   fetchMarketQuote,
+  getCachedMarketQuote,
   listItemOnMarket,
-  sleepCountdownWithSkip,
-  sleepWithAbort,
   SteamRateLimitError,
 } from './market-api';
 import {
@@ -48,13 +47,17 @@ import {
   formatCents,
   formatCnyYuan,
   formatSellDepthTooltip,
+  getBalanceRatioClass,
+  getMinimumBuyerPriceCents,
   getStrategyLabel,
   inputValueToCents,
+  isHighValueListing,
   resolveStrategyPrice,
   signedInputValueToCents,
   type CustomPriceOptions,
 } from './pricing';
 import { loadSettings, loadSettingsSync, saveSettings } from './settings';
+import { BatchTaskController } from './task-runner';
 import type {
   CalculatedListingPrice,
   CustomPriceMode,
@@ -66,11 +69,18 @@ import type {
   WalletFeeConfig,
 } from './types';
 
-interface LogEntry {
-  time: string;
-  level: 'info' | 'ok' | 'warn' | 'err';
-  text: string;
-}
+type ListerTaskMode = 'pricing' | 'selling';
+type ListerSortMode =
+  | 'default'
+  | 'price_desc'
+  | 'price_asc'
+  | 'total_desc'
+  | 'ratio_asc'
+  | 'spread_desc'
+  | 'name_asc';
+type ListerQuickFilter = 'all' | 'commodity' | 'priced' | 'modified' | 'with_cost';
+
+const TABLE_PAGE_SIZE = 300;
 
 interface FailedSellItem {
   groupKey: string;
@@ -90,55 +100,75 @@ interface FailedSellItem {
 
 export class BatchListerUI {
   private settings: PluginSettings | null = null;
+  private settingsMutatedByUser = false;
   private wallet: WalletFeeConfig = createWalletFeeConfig(null);
   private fxRate: ExchangeRateInfo | null = null;
   private isLoadingFx = false;
+
   private groups: ItemGroup[] = [];
+  private groupMap = new Map<string, ItemGroup>();
   private gameTabs: DetectedGameTab[] = [];
   private currentAppId = 0;
   private currentAppName = '未扫描';
   private totalScannedAssets = 0;
+
   private searchQuery = '';
+  private sortMode: ListerSortMode = 'default';
+  private quickFilter: ListerQuickFilter = 'all';
+  private tableDisplayLimit = TABLE_PAGE_SIZE;
   private expandedGroupKeys = new Set<string>();
-  private logs: LogEntry[] = [];
+
   private failedQueue: FailedSellItem[] = [];
   private pendingSellPlan: FailedSellItem[] = [];
+
   private historyRecords: ListingHistoryRecord[] = [];
+  private historyMutatedByUser = false;
   private historyStoragePath = '';
-  private historyDisplayLimit = 500;
   private historySaveTimer: number | null = null;
   private historySaveDirty = false;
   private historySaveInFlight: Promise<void> | null = null;
   private activeView: 'sell' | 'history' = 'sell';
-  private historySearchQuery = '';
-  private historyAppFilter = 'all';
-  private historyRangeFilter: 'all' | 'today' | '7d' | '30d' = 'all';
 
   private isOpen = false;
   private isScanning = false;
-  private isRunningTask: 'none' | 'pricing' | 'selling' = 'none';
-  private isPaused = false;
-  private isResting = false;
-  private skipCurrentRest = false;
-  private abortController: AbortController | null = null;
-  private progressCurrent = 0;
-  private progressTotal = 0;
-  private progressLabel = '';
 
   private backdropEl: HTMLDivElement | null = null;
   private modalEl: HTMLDivElement | null = null;
   private panelMounted = false;
 
+  private readonly logger = new LogPanelController('smbl-log-list', 300);
+  private readonly task = new BatchTaskController<ListerTaskMode>({
+    wrapId: 'smbl-progress-wrap',
+    labelId: 'smbl-progress-label',
+    countId: 'smbl-progress-count',
+    fillId: 'smbl-progress-fill',
+  });
+  private readonly historyView: ListingHistoryView;
+
+  constructor() {
+    this.historyView = new ListingHistoryView({
+      getRecords: () => this.historyRecords,
+      setRecords: (next) => {
+        this.historyMutatedByUser = true;
+        this.historyRecords = next;
+        this.historySaveDirty = true;
+      },
+      getStoragePath: () => this.historyStoragePath,
+      flushSave: () => this.flushHistorySave(),
+      onLog: (level, text) => this.addLog(level, text),
+    });
+  }
+
   public async mount(): Promise<void> {
     if (this.panelMounted) return;
     this.panelMounted = true;
 
-    this.injectStyles();
+    injectPluginStyles();
     const ctx = resolveSteamPageContext();
     this.wallet = createWalletFeeConfig(ctx.walletInfo);
     // Load localStorage synchronously first so buttons & panel mount immediately even if Lua FFI is slow/blocked
     this.settings = loadSettingsSync();
-    this.historyRecords = loadListingHistorySync();
+    this.historyRecords = filterTombstonedRecords(loadListingHistorySync());
     this.historyStoragePath = '浏览器本地存储 (localStorage)';
 
     this.mountTriggerButtons();
@@ -149,26 +179,40 @@ export class BatchListerUI {
       this.openPanel();
     }
 
-    // Hydrate persisted settings & disk history from Millennium Lua backend in the background
     void this.hydrateBackendState();
   }
 
   private async hydrateBackendState(): Promise<void> {
     try {
-      const [settings, history, storagePath] = await Promise.all([
+      const [backendSettings, backendHistory, storagePath] = await Promise.all([
         loadSettings(),
         loadListingHistory(),
         getHistoryStoragePath(),
       ]);
-      this.settings = settings;
-      this.historyRecords = history;
-      this.historyStoragePath = storagePath;
-      this.syncSettingsControls();
-      this.renderHistoryTabBadge();
-      if (this.activeView === 'history') {
-        this.renderHistoryView();
+
+      if (!this.settingsMutatedByUser) {
+        this.settings = backendSettings;
+        this.syncSettingsControls();
       }
-      if (this.settings.autoOpenOnInventory && !this.isOpen) {
+
+      if (!this.historyMutatedByUser) {
+        this.historyRecords = backendHistory;
+      } else {
+        // Merge newly created in-session records with hydrated disk records while respecting tombstones
+        const map = new Map<string, ListingHistoryRecord>();
+        for (const r of backendHistory) map.set(r.id, r);
+        for (const r of this.historyRecords) map.set(r.id, r);
+        this.historyRecords = filterTombstonedRecords(Array.from(map.values())).sort(
+          (a, b) => b.timestamp - a.timestamp,
+        );
+      }
+
+      this.historyStoragePath = storagePath;
+      this.historyView.renderTabBadge();
+      if (this.activeView === 'history') {
+        this.historyView.render();
+      }
+      if (this.settings?.autoOpenOnInventory && !this.isOpen) {
         this.openPanel();
       }
     } catch {
@@ -176,11 +220,21 @@ export class BatchListerUI {
     }
   }
 
-  private injectStyles(): void {
-    injectPluginStyles();
+  private rebuildGroupMap(): void {
+    this.groupMap.clear();
+    for (const g of this.groups) {
+      this.groupMap.set(g.groupKey, g);
+    }
+  }
+
+  private persistSettings(): void {
+    if (!this.settings) return;
+    this.settingsMutatedByUser = true;
+    void saveSettings(this.settings);
   }
 
   private scheduleHistorySave(): void {
+    this.historyMutatedByUser = true;
     this.historySaveDirty = true;
     if (this.historySaveTimer !== null) return;
     this.historySaveTimer = window.setTimeout(() => {
@@ -219,7 +273,6 @@ export class BatchListerUI {
   }
 
   private mountTriggerButtons(): void {
-    // 1. Floating button (always accessible regardless of Steam layout variations)
     if (!document.getElementById('smbl-fab-btn')) {
       const fab = document.createElement('button');
       fab.id = 'smbl-fab-btn';
@@ -230,7 +283,6 @@ export class BatchListerUI {
       document.body.appendChild(fab);
     }
 
-    // 2. Inline toolbar button inside Steam's inventory filter bar when present (with brief retry if rendered lazily)
     const tryMountInline = (): boolean => {
       if (document.getElementById('smbl-inline-btn')?.isConnected) return true;
       const target =
@@ -263,7 +315,7 @@ export class BatchListerUI {
     const gamesList = document.querySelector('.games_list_tabs');
     if (!gamesList) return;
     gamesList.addEventListener('click', () => {
-      if (!this.isOpen || this.isRunningTask !== 'none') return;
+      if (!this.isOpen || this.task.isBusy) return;
       window.setTimeout(() => {
         const activeId = getActiveAppIdFromPage();
         if (activeId && activeId !== this.currentAppId) {
@@ -302,6 +354,24 @@ export class BatchListerUI {
 
         <div class="smbl-toolbar">
           <input type="text" class="smbl-input smbl-search" id="smbl-search-input" placeholder="搜索物品名 / 英文名 / 类型..." />
+
+          <div class="smbl-filter-pills" id="smbl-filter-pills" title="快捷筛选库存分类">
+            <button type="button" class="smbl-pill smbl-active" data-qfilter="all">全部</button>
+            <button type="button" class="smbl-pill" data-qfilter="commodity">大宗</button>
+            <button type="button" class="smbl-pill" data-qfilter="priced">已查价</button>
+            <button type="button" class="smbl-pill" data-qfilter="modified">含修饰</button>
+            <button type="button" class="smbl-pill" data-qfilter="with_cost">已填成本</button>
+          </div>
+
+          <select class="smbl-select" id="smbl-sort-select" title="列表排序方式">
+            <option value="default">默认排序（数量多→少）</option>
+            <option value="price_desc">按单价（高→低）</option>
+            <option value="price_asc">按单价（低→高）</option>
+            <option value="total_desc">按整组总价（高→低）</option>
+            <option value="ratio_asc">按余额率（低→高·最优）</option>
+            <option value="spread_desc">按求购贴近度（秒出优先）</option>
+            <option value="name_asc">按名称排序</option>
+          </select>
 
           <button type="button" class="smbl-btn" id="smbl-sel-all-btn">全选</button>
           <button type="button" class="smbl-btn" id="smbl-sel-dup-btn">仅选重复</button>
@@ -370,8 +440,8 @@ export class BatchListerUI {
             <input type="checkbox" id="smbl-opt-keep-one" />
             保留 1 件
           </label>
-          <label class="smbl-check-label">
-            高价提醒(元):
+          <label class="smbl-check-label" title="单件折合人民币达到或超过该金额时标红并在确认弹窗提醒（0 关闭）">
+            高价提醒(¥):
             <input type="number" min="0" step="10" class="smbl-mini-input" style="width:58px;" id="smbl-opt-threshold" />
           </label>
           <label class="smbl-check-label" title="上架价低于市场最低卖价的该百分比时标红拦截提醒（0 关闭）">
@@ -493,7 +563,7 @@ export class BatchListerUI {
     `;
 
     backdrop.addEventListener('click', (e) => {
-      if (e.target === backdrop && this.isRunningTask === 'none') {
+      if (e.target === backdrop && !this.task.isBusy) {
         this.closePanel();
       }
     });
@@ -511,6 +581,12 @@ export class BatchListerUI {
         </div>
       </div>
     `;
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) {
+        this.pendingSellPlan = [];
+        modal.classList.remove('smbl-open');
+      }
+    });
 
     document.body.appendChild(backdrop);
     document.body.appendChild(modal);
@@ -518,6 +594,7 @@ export class BatchListerUI {
     this.modalEl = modal;
 
     this.bindPanelEvents();
+    this.historyView.bindEvents();
     this.syncSettingsControls();
     this.renderWalletBadge();
     this.renderAll();
@@ -541,67 +618,10 @@ export class BatchListerUI {
       this.switchView(view);
     });
 
-    const onHistSearch = debounce((val: string) => {
-      this.historySearchQuery = val.trim().toLowerCase();
-      this.historyDisplayLimit = 500;
-      this.renderHistoryView();
-    }, 150);
-    $<HTMLInputElement>('smbl-hist-search').addEventListener('input', (e) => {
-      onHistSearch((e.target as HTMLInputElement).value);
-    });
-
-    $<HTMLSelectElement>('smbl-hist-app').addEventListener('change', (e) => {
-      this.historyAppFilter = (e.target as HTMLSelectElement).value;
-      this.historyDisplayLimit = 500;
-      this.renderHistoryView();
-    });
-
-    $<HTMLSelectElement>('smbl-hist-range').addEventListener('change', (e) => {
-      this.historyRangeFilter = (e.target as HTMLSelectElement).value as 'all' | 'today' | '7d' | '30d';
-      this.historyDisplayLimit = 500;
-      this.renderHistoryView();
-    });
-
-    $<HTMLButtonElement>('smbl-hist-export').addEventListener('click', () => {
-      this.exportHistoryCsv();
-    });
-
-    $<HTMLButtonElement>('smbl-hist-clear').addEventListener('click', () => {
-      if (this.historyRecords.length === 0) return;
-      if (!window.confirm(`确定要清空本地保存的全部 ${this.historyRecords.length} 条上架记录吗？此操作不可撤销。`)) {
-        return;
-      }
-      this.historyRecords = [];
-      this.historySaveDirty = true;
-      void this.flushHistorySave();
-      this.renderHistoryTabBadge();
-      this.renderHistoryView();
-      this.addLog('warn', '已清空本地全部上架记录');
-    });
-
-    $<HTMLTableSectionElement>('smbl-hist-tbody').addEventListener('click', (e) => {
-      const targetEl = e.target as HTMLElement;
-      const moreBtn = targetEl.closest<HTMLButtonElement>('button[data-load-more-history]');
-      if (moreBtn) {
-        this.historyDisplayLimit += 500;
-        this.renderHistoryView();
-        return;
-      }
-      const btn = targetEl.closest<HTMLButtonElement>('button[data-del-id]');
-      if (!btn) return;
-      const id = btn.dataset.delId;
-      if (!id) return;
-      this.historyRecords = this.historyRecords.filter((r) => r.id !== id);
-      this.historySaveDirty = true;
-      void this.flushHistorySave();
-      this.renderHistoryTabBadge();
-      this.renderHistoryView();
-    });
-
     $<HTMLButtonElement>('smbl-fx-refresh-btn').addEventListener('click', () => {
       if (this.settings && this.settings.manualFxRateToCny > 0) {
         this.settings.manualFxRateToCny = 0;
-        void saveSettings(this.settings);
+        this.persistSettings();
       }
       void this.refreshExchangeRate(true);
     });
@@ -617,14 +637,14 @@ export class BatchListerUI {
       const trimmed = input.trim();
       if (!trimmed) {
         this.settings.manualFxRateToCny = 0;
-        void saveSettings(this.settings);
+        this.persistSettings();
         void this.refreshExchangeRate(false);
         return;
       }
       const val = Number(trimmed);
       if (Number.isFinite(val) && val > 0 && val <= 1000) {
         this.settings.manualFxRateToCny = val;
-        void saveSettings(this.settings);
+        this.persistSettings();
         void this.refreshExchangeRate(false);
       } else {
         this.addLog('warn', '输入的汇率格式无效，请填写大于 0 的数字');
@@ -633,11 +653,32 @@ export class BatchListerUI {
 
     const onSearchInput = debounce((val: string) => {
       this.searchQuery = val.trim().toLowerCase();
+      this.tableDisplayLimit = TABLE_PAGE_SIZE;
       this.renderTable();
       this.renderSummary();
     }, 150);
     $<HTMLInputElement>('smbl-search-input').addEventListener('input', (e) => {
       onSearchInput((e.target as HTMLInputElement).value);
+    });
+
+    $<HTMLDivElement>('smbl-filter-pills').addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-qfilter]');
+      if (!btn) return;
+      const next = (btn.dataset.qfilter as ListerQuickFilter) || 'all';
+      if (next === this.quickFilter) return;
+      this.quickFilter = next;
+      this.tableDisplayLimit = TABLE_PAGE_SIZE;
+      document
+        .querySelectorAll<HTMLButtonElement>('#smbl-filter-pills button[data-qfilter]')
+        .forEach((el) => el.classList.toggle('smbl-active', el.dataset.qfilter === next));
+      this.renderTable();
+      this.renderSummary();
+    });
+
+    $<HTMLSelectElement>('smbl-sort-select').addEventListener('change', (e) => {
+      this.sortMode = (e.target as HTMLSelectElement).value as ListerSortMode;
+      this.tableDisplayLimit = TABLE_PAGE_SIZE;
+      this.renderTable();
     });
 
     document.addEventListener('keydown', (e) => {
@@ -647,7 +688,7 @@ export class BatchListerUI {
         this.modalEl.classList.remove('smbl-open');
         return;
       }
-      if (this.isOpen && this.isRunningTask === 'none') {
+      if (this.isOpen && !this.task.isBusy) {
         this.closePanel();
       }
     });
@@ -664,7 +705,7 @@ export class BatchListerUI {
       const strategy = btn.dataset.strategy as PricingStrategy;
       if (strategy === this.settings.strategy) return;
       this.settings.strategy = strategy;
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.addLog('info', `已切换定价策略：${getStrategyLabel(strategy, this.getCustomPriceOptions())}`);
       this.syncSettingsControls();
       this.renderTable();
@@ -674,7 +715,7 @@ export class BatchListerUI {
     $<HTMLSelectElement>('smbl-custom-mode').addEventListener('change', (e) => {
       if (!this.settings) return;
       this.settings.customPriceMode = (e.target as HTMLSelectElement).value as CustomPriceMode;
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.syncSettingsControls();
       this.renderTable();
       this.renderSummary();
@@ -688,19 +729,19 @@ export class BatchListerUI {
         const cents = inputValueToCents(raw);
         if (cents !== null) {
           this.settings.customFixedPriceCents = cents;
-          void saveSettings(this.settings);
+          this.persistSettings();
         }
       } else if (mode === 'offset_lowest_sell') {
         const cents = signedInputValueToCents(raw);
         if (cents !== null) {
           this.settings.customOffsetCents = cents;
-          void saveSettings(this.settings);
+          this.persistSettings();
         }
       } else if (mode === 'percent_lowest_sell') {
         const pct = Math.round(Number(raw));
         if (Number.isFinite(pct) && pct >= 10 && pct <= 500) {
           this.settings.customPercent = pct;
-          void saveSettings(this.settings);
+          this.persistSettings();
         }
       }
       this.syncSettingsControls();
@@ -762,7 +803,7 @@ export class BatchListerUI {
     $<HTMLInputElement>('smbl-opt-human-mode').addEventListener('change', (e) => {
       if (!this.settings) return;
       this.settings.humanMode = (e.target as HTMLInputElement).checked;
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.syncSettingsControls();
       this.addLog(
         'info',
@@ -779,7 +820,7 @@ export class BatchListerUI {
       if (this.settings.sellDelayMaxMs < ms) {
         this.settings.sellDelayMaxMs = ms;
       }
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.syncSettingsControls();
     });
 
@@ -787,7 +828,7 @@ export class BatchListerUI {
       if (!this.settings) return;
       const ms = Math.max(1000, Math.min(60000, parseInt((e.target as HTMLInputElement).value, 10) || 5200));
       this.settings.sellDelayMaxMs = Math.max(ms, this.settings.sellDelayMinMs);
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.syncSettingsControls();
     });
 
@@ -796,7 +837,7 @@ export class BatchListerUI {
       const n = Math.max(0, Math.min(500, parseInt((e.target as HTMLInputElement).value, 10) || 0));
       this.settings.batchRestEvery = n;
       (e.target as HTMLInputElement).value = String(n);
-      void saveSettings(this.settings);
+      this.persistSettings();
     });
 
     $<HTMLInputElement>('smbl-opt-rest-min').addEventListener('change', (e) => {
@@ -806,7 +847,7 @@ export class BatchListerUI {
       if (this.settings.batchRestMaxSec < sec) {
         this.settings.batchRestMaxSec = sec;
       }
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.syncSettingsControls();
     });
 
@@ -814,7 +855,7 @@ export class BatchListerUI {
       if (!this.settings) return;
       const sec = Math.max(5, Math.min(600, parseInt((e.target as HTMLInputElement).value, 10) || 60));
       this.settings.batchRestMaxSec = Math.max(sec, this.settings.batchRestMinSec);
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.syncSettingsControls();
     });
 
@@ -823,14 +864,14 @@ export class BatchListerUI {
       const pct = Math.max(0, Math.min(95, parseInt((e.target as HTMLInputElement).value, 10) || 0));
       this.settings.lowPriceWarnPercent = pct;
       (e.target as HTMLInputElement).value = String(pct);
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.renderTable();
     });
 
     $<HTMLInputElement>('smbl-opt-whole-units').addEventListener('change', (e) => {
       if (!this.settings) return;
       this.settings.roundToWholeUnits = (e.target as HTMLInputElement).checked;
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.syncSettingsControls();
       this.renderTable();
       this.renderSummary();
@@ -839,7 +880,7 @@ export class BatchListerUI {
     $<HTMLInputElement>('smbl-opt-anti-undercut').addEventListener('change', (e) => {
       if (!this.settings) return;
       this.settings.antiUndercutSkip = (e.target as HTMLInputElement).checked;
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.addLog(
         'info',
         this.settings.antiUndercutSkip
@@ -855,7 +896,7 @@ export class BatchListerUI {
       const qty = Math.max(1, Math.min(20, parseInt((e.target as HTMLInputElement).value, 10) || 3));
       this.settings.antiUndercutMaxQty = qty;
       (e.target as HTMLInputElement).value = String(qty);
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.renderTable();
       this.renderSummary();
     });
@@ -865,7 +906,7 @@ export class BatchListerUI {
       const gap = Math.max(1, Math.min(50, parseInt((e.target as HTMLInputElement).value, 10) || 5));
       this.settings.antiUndercutMinGapPercent = gap;
       (e.target as HTMLInputElement).value = String(gap);
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.renderTable();
       this.renderSummary();
     });
@@ -873,13 +914,13 @@ export class BatchListerUI {
     $<HTMLInputElement>('smbl-opt-skip-mod').addEventListener('change', (e) => {
       if (!this.settings) return;
       this.settings.skipModified = (e.target as HTMLInputElement).checked;
-      void saveSettings(this.settings);
+      this.persistSettings();
     });
 
     $<HTMLInputElement>('smbl-opt-keep-one').addEventListener('change', (e) => {
       if (!this.settings) return;
       this.settings.keepOneDuplicate = (e.target as HTMLInputElement).checked;
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.applyKeepOneToGroups();
       this.renderTable();
       this.renderSummary();
@@ -889,7 +930,7 @@ export class BatchListerUI {
       if (!this.settings) return;
       const major = Math.max(0, Number((e.target as HTMLInputElement).value) || 0);
       this.settings.highValueThresholdCents = Math.round(major * 100);
-      void saveSettings(this.settings);
+      this.persistSettings();
       this.renderTable();
     });
 
@@ -898,7 +939,7 @@ export class BatchListerUI {
       const ms = Math.max(500, Math.min(10000, parseInt((e.target as HTMLInputElement).value, 10) || 1500));
       this.settings.priceDelayMs = ms;
       (e.target as HTMLInputElement).value = String(ms);
-      void saveSettings(this.settings);
+      this.persistSettings();
     });
 
     $<HTMLInputElement>('smbl-opt-sell-delay').addEventListener('change', (e) => {
@@ -906,12 +947,11 @@ export class BatchListerUI {
       const ms = Math.max(500, Math.min(10000, parseInt((e.target as HTMLInputElement).value, 10) || 1200));
       this.settings.sellDelayMs = ms;
       (e.target as HTMLInputElement).value = String(ms);
-      void saveSettings(this.settings);
+      this.persistSettings();
     });
 
     $<HTMLButtonElement>('smbl-clear-log-btn').addEventListener('click', () => {
-      this.logs = [];
-      this.renderLogs();
+      this.logger.clear();
     });
 
     $<HTMLButtonElement>('smbl-multisell-btn').addEventListener('click', () => {
@@ -919,23 +959,19 @@ export class BatchListerUI {
     });
 
     $<HTMLButtonElement>('smbl-skip-rest-btn').addEventListener('click', () => {
-      if (this.isResting) {
-        this.skipCurrentRest = true;
+      if (this.task.skipRest()) {
         this.addLog('info', '已手动跳过本次休眠，继续上架...');
       }
     });
 
     $<HTMLButtonElement>('smbl-pause-btn').addEventListener('click', () => {
-      this.isPaused = !this.isPaused;
-      this.addLog('warn', this.isPaused ? '任务已暂停，点击“继续”恢复' : '任务已继续');
+      const paused = this.task.togglePause();
+      this.addLog('warn', paused ? '任务已暂停，点击“继续”恢复' : '任务已继续');
       this.renderTaskControls();
     });
 
     $<HTMLButtonElement>('smbl-stop-btn').addEventListener('click', () => {
-      if (this.abortController) {
-        this.abortController.abort();
-      }
-      this.isPaused = false;
+      this.task.abort();
       this.addLog('warn', '正在停止当前任务...');
     });
 
@@ -963,14 +999,14 @@ export class BatchListerUI {
       }
     });
 
-    // Delegated table interactions
+    // Delegated table interactions with O(1) single-row updates that preserve Tab focus
     const tbody = $<HTMLTableSectionElement>('smbl-tbody');
     tbody.addEventListener('change', (e) => {
       const target = e.target as HTMLInputElement;
       const tr = target.closest<HTMLTableRowElement>('tr[data-group-key]');
       if (!tr) return;
       const key = tr.dataset.groupKey!;
-      const group = this.groups.find((g) => g.groupKey === key);
+      const group = this.groupMap.get(key);
       if (!group) return;
 
       if (target.classList.contains('smbl-row-check')) {
@@ -978,14 +1014,15 @@ export class BatchListerUI {
         tr.classList.toggle('smbl-row-selected', group.selected);
         this.renderSummary();
       } else if (target.classList.contains('smbl-qty-input')) {
-        const val = Math.max(1, Math.min(group.assets.length, parseInt(target.value, 10) || 1));
+        const maxQty = getGroupTotalUnits(group);
+        const val = Math.max(1, Math.min(maxQty, parseInt(target.value, 10) || 1));
         group.quantityToSell = val;
         target.value = String(val);
         this.renderSummary();
       } else if (target.classList.contains('smbl-price-input')) {
         const cents = inputValueToCents(target.value);
         group.manualBuyerPriceCents = cents;
-        this.renderTable();
+        this.updateGroupRowDom(group);
         this.renderSummary();
       } else if (target.classList.contains('smbl-cost-input')) {
         const raw = target.value.trim().replace(/,/g, '.');
@@ -993,13 +1030,14 @@ export class BatchListerUI {
         const costCny = Number.isFinite(num) && num > 0 ? num : null;
         group.costPriceCny = costCny;
         saveCostPriceCny(group.appid, group.marketHashName, costCny);
+        this.updateGroupRowDom(group);
         // Sync identical marketHashName groups (e.g. split modified copies)
         for (const other of this.groups) {
           if (other !== group && other.appid === group.appid && other.marketHashName === group.marketHashName) {
             other.costPriceCny = costCny;
+            this.updateGroupRowDom(other);
           }
         }
-        this.renderTable();
         this.renderSummary();
       }
     });
@@ -1007,18 +1045,29 @@ export class BatchListerUI {
     tbody.addEventListener('click', (e) => {
       const targetEl = e.target as HTMLElement;
 
+      const loadMoreBtn = targetEl.closest<HTMLButtonElement>('button[data-load-more-sell]');
+      if (loadMoreBtn) {
+        if (loadMoreBtn.dataset.loadMoreSell === 'all') {
+          this.tableDisplayLimit = Number.MAX_SAFE_INTEGER;
+        } else {
+          this.tableDisplayLimit += TABLE_PAGE_SIZE;
+        }
+        this.renderTable();
+        return;
+      }
+
       // Clicking a price tier row inside the expanded orderbook drawer sets that manual price
       const obRow = targetEl.closest<HTMLTableRowElement>('tr[data-ob-price-cents]');
       if (obRow) {
         const drawerTr = obRow.closest<HTMLTableRowElement>('tr[data-group-key]');
         if (!drawerTr) return;
-        const group = this.groups.find((g) => g.groupKey === drawerTr.dataset.groupKey);
+        const group = this.groupMap.get(drawerTr.dataset.groupKey || '');
         const cents = parseInt(obRow.dataset.obPriceCents || '', 10);
         if (group && Number.isFinite(cents) && cents > 0) {
           group.manualBuyerPriceCents = cents;
           group.selected = true;
           this.addLog('info', `[${group.displayName}] 已从盘口快速设定标价为 ${formatCents(cents, this.wallet)}`);
-          this.renderTable();
+          this.updateGroupRowDom(group);
           this.renderSummary();
         }
         return;
@@ -1028,7 +1077,7 @@ export class BatchListerUI {
       const depthCell = targetEl.closest<HTMLTableCellElement>('td.smbl-depth-cell');
       if (depthCell && !targetEl.closest('button, input')) {
         const tr = depthCell.closest<HTMLTableRowElement>('tr[data-group-key]');
-        const group = tr ? this.groups.find((g) => g.groupKey === tr.dataset.groupKey) : null;
+        const group = tr ? this.groupMap.get(tr.dataset.groupKey || '') : null;
         if (group) {
           this.toggleGroupDepthDrawer(group);
         }
@@ -1039,14 +1088,14 @@ export class BatchListerUI {
       if (!btn) return;
       const tr = btn.closest<HTMLTableRowElement>('tr[data-group-key]');
       if (!tr) return;
-      const group = this.groups.find((g) => g.groupKey === tr.dataset.groupKey);
+      const group = this.groupMap.get(tr.dataset.groupKey || '');
       if (!group) return;
 
       if (btn.dataset.action === 'fetch-one') {
         void this.fetchSingleGroupPrice(group, true);
       } else if (btn.dataset.action === 'reset-manual') {
         group.manualBuyerPriceCents = null;
-        this.renderTable();
+        this.updateGroupRowDom(group);
         this.renderSummary();
       } else if (btn.dataset.action === 'toggle-depth') {
         this.toggleGroupDepthDrawer(group);
@@ -1056,16 +1105,15 @@ export class BatchListerUI {
           group.manualBuyerPriceCents = cents;
           group.selected = true;
           this.addLog('info', `[${group.displayName}] 已快捷设定标价为 ${formatCents(cents, this.wallet)}`);
-          this.renderTable();
+          this.updateGroupRowDom(group);
           this.renderSummary();
         }
       }
     });
 
-    // Delegated game tab switch
     $<HTMLDivElement>('smbl-gamebar').addEventListener('click', (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-appid]');
-      if (!btn || this.isRunningTask !== 'none' || this.isScanning) return;
+      if (!btn || this.task.isBusy || this.isScanning) return;
       const appid = Number(btn.dataset.appid);
       if (!appid) return;
       void this.handleSwitchGameTab(appid);
@@ -1120,10 +1168,10 @@ export class BatchListerUI {
   }
 
   public closePanel(): void {
-    if (this.isRunningTask !== 'none') {
+    if (this.task.isBusy) {
       const ok = window.confirm('当前仍有批量任务正在运行，确定要停止并关闭面板吗？');
       if (!ok) return;
-      this.abortController?.abort();
+      this.task.abort();
     }
     this.isOpen = false;
     this.pendingSellPlan = [];
@@ -1143,9 +1191,10 @@ export class BatchListerUI {
   }
 
   public async scanCurrentInventory(): Promise<void> {
-    if (this.isScanning || this.isRunningTask !== 'none') return;
+    if (this.isScanning || this.task.isBusy) return;
     this.isScanning = true;
     this.failedQueue = [];
+    this.tableDisplayLimit = TABLE_PAGE_SIZE;
     this.renderTaskControls();
 
     const badge = document.getElementById('smbl-app-badge');
@@ -1171,11 +1220,13 @@ export class BatchListerUI {
       for (const g of this.groups) {
         g.costPriceCny = getSavedCostPriceCny(g.appid, g.marketHashName);
       }
+      this.rebuildGroupMap();
       this.gameTabs = getAvailableGameTabs();
 
+      const totalMarketableUnits = this.groups.reduce((s, g) => s + getGroupTotalUnits(g), 0);
       this.addLog(
         'ok',
-        `扫描完成 [${this.currentAppName}]：共 ${this.totalScannedAssets} 件，可上架 ${result.assets.length} 件（${this.groups.length} 组）｜钱包 ${this.wallet.currencyCode}${this.wallet.walletDetected ? '' : '(未检测到，使用默认)'} 费率 ${(this.wallet.steamFeePercent * 100).toFixed(0)}%+${(this.wallet.publisherFeePercentDefault * 100).toFixed(0)}%`,
+        `扫描完成 [${this.currentAppName}]：共扫描 ${this.totalScannedAssets} 项，可上架 ${totalMarketableUnits} 件（${this.groups.length} 组）｜钱包 ${this.wallet.currencyCode}${this.wallet.walletDetected ? '' : '(未检测到，使用默认)'} 费率 ${(this.wallet.steamFeePercent * 100).toFixed(0)}%+${(this.wallet.publisherFeePercentDefault * 100).toFixed(0)}%`,
       );
       if (result.truncated) {
         this.addLog(
@@ -1195,23 +1246,111 @@ export class BatchListerUI {
   private applyKeepOneToGroups(): void {
     const keepOne = Boolean(this.settings?.keepOneDuplicate);
     for (const g of this.groups) {
+      const total = getGroupTotalUnits(g);
       if (keepOne) {
-        g.quantityToSell = Math.max(1, g.assets.length - 1);
+        g.quantityToSell = Math.max(1, total - 1);
       } else {
-        g.quantityToSell = g.assets.length;
+        g.quantityToSell = total;
       }
     }
   }
 
   private getFilteredGroups(): ItemGroup[] {
-    if (!this.searchQuery) return this.groups;
     const q = this.searchQuery;
-    return this.groups.filter(
-      (g) =>
-        g.displayName.toLowerCase().includes(q) ||
-        g.marketHashName.toLowerCase().includes(q) ||
-        g.typeText.toLowerCase().includes(q),
-    );
+    const qf = this.quickFilter;
+
+    const filtered = this.groups.filter((g) => {
+      if (qf === 'commodity' && !g.commodity) return false;
+      if (qf === 'priced' && !g.quote && g.manualBuyerPriceCents === null) return false;
+      if (qf === 'modified' && !g.hasModifier) return false;
+      if (qf === 'with_cost' && (g.costPriceCny === null || g.costPriceCny <= 0)) return false;
+
+      if (q) {
+        return (
+          g.displayName.toLowerCase().includes(q) ||
+          g.marketHashName.toLowerCase().includes(q) ||
+          g.typeText.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+
+    if (this.sortMode === 'default') {
+      return filtered;
+    }
+
+    const fx = this.getEffectiveFxRate();
+    const unitPrice = (g: ItemGroup): number | null => {
+      const calc = this.getEffectivePrice(g);
+      return calc ? calc.buyerPaysCents : g.quote?.lowestSellCents ?? null;
+    };
+    const groupBalanceRatio = (g: ItemGroup): number | null => {
+      if (!g.costPriceCny || g.costPriceCny <= 0) return null;
+      const calc = this.getEffectivePrice(g);
+      const sellerCny = calc ? centsToCnyYuan(calc.sellerReceivesCents, fx) : null;
+      const br = calculateBalanceRatio(g.costPriceCny, sellerCny);
+      return br ? br.ratio : null;
+    };
+    const buySellSpread = (g: ItemGroup): number | null => {
+      const sell = g.quote?.lowestSellCents ?? null;
+      const buy = g.quote?.highestBuyCents ?? null;
+      if (!sell || sell <= 0 || !buy || buy <= 0) return null;
+      return buy / sell;
+    };
+
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      switch (this.sortMode) {
+        case 'price_desc': {
+          const pa = unitPrice(a);
+          const pb = unitPrice(b);
+          if (pa === null && pb === null) return 0;
+          if (pa === null) return 1;
+          if (pb === null) return -1;
+          return pb - pa;
+        }
+        case 'price_asc': {
+          const pa = unitPrice(a);
+          const pb = unitPrice(b);
+          if (pa === null && pb === null) return 0;
+          if (pa === null) return 1;
+          if (pb === null) return -1;
+          return pa - pb;
+        }
+        case 'total_desc': {
+          const pa = unitPrice(a);
+          const pb = unitPrice(b);
+          const ta = pa !== null ? pa * getGroupTotalUnits(a) : null;
+          const tb = pb !== null ? pb * getGroupTotalUnits(b) : null;
+          if (ta === null && tb === null) return 0;
+          if (ta === null) return 1;
+          if (tb === null) return -1;
+          return tb - ta;
+        }
+        case 'ratio_asc': {
+          const ra = groupBalanceRatio(a);
+          const rb = groupBalanceRatio(b);
+          if (ra === null && rb === null) return 0;
+          if (ra === null) return 1;
+          if (rb === null) return -1;
+          return ra - rb;
+        }
+        case 'spread_desc': {
+          const sa = buySellSpread(a);
+          const sb = buySellSpread(b);
+          if (sa === null && sb === null) return 0;
+          if (sa === null) return 1;
+          if (sb === null) return -1;
+          return sb - sa;
+        }
+        case 'name_asc':
+          return a.displayName.localeCompare(b.displayName, 'zh-CN');
+        default:
+          return 0;
+      }
+    });
+
+    return sorted;
   }
 
   private selectFiltered(mode: 'all' | 'duplicates' | 'invert' | 'none'): void {
@@ -1219,17 +1358,18 @@ export class BatchListerUI {
     const skipModified = Boolean(this.settings?.skipModified);
 
     for (const g of visible) {
+      const totalUnits = getGroupTotalUnits(g);
       if (mode === 'none') {
         g.selected = false;
       } else if (mode === 'all') {
         g.selected = !(skipModified && g.hasModifier);
-        if (g.selected && this.settings?.keepOneDuplicate && g.assets.length <= 1) {
+        if (g.selected && this.settings?.keepOneDuplicate && totalUnits <= 1) {
           g.selected = false;
         }
       } else if (mode === 'duplicates') {
-        if (g.assets.length > 1 && !(skipModified && g.hasModifier)) {
+        if (totalUnits > 1 && !(skipModified && g.hasModifier)) {
           g.selected = true;
-          g.quantityToSell = g.assets.length - 1;
+          g.quantityToSell = totalUnits - 1;
         } else {
           g.selected = false;
         }
@@ -1284,29 +1424,19 @@ export class BatchListerUI {
     );
   }
 
-  private async waitIfPaused(signal: AbortSignal): Promise<void> {
-    while (this.isPaused) {
-      if (signal.aborted) {
-        throw new DOMException('Aborted', 'AbortError');
-      }
-      await sleepWithAbort(200, signal);
-    }
-  }
-
   private toggleGroupDepthDrawer(group: ItemGroup): void {
     if (this.expandedGroupKeys.has(group.groupKey)) {
       this.expandedGroupKeys.delete(group.groupKey);
-      this.renderTable();
+      this.updateGroupRowDom(group);
       return;
     }
     this.expandedGroupKeys.add(group.groupKey);
-    this.renderTable();
+    this.updateGroupRowDom(group);
 
-    // Auto-fetch full histogram (sell + buy orderbook) if missing or only overview was fetched
     const hasLevels =
       (group.quote?.sellOrderLevels?.length ?? 0) > 0 ||
       (group.quote?.buyOrderLevels?.length ?? 0) > 0;
-    if (!hasLevels && group.priceStatus !== 'loading' && this.isRunningTask === 'none') {
+    if (!hasLevels && group.priceStatus !== 'loading' && !this.task.isBusy) {
       void this.fetchSingleGroupPrice(group, false);
     }
   }
@@ -1319,12 +1449,15 @@ export class BatchListerUI {
     const q = g.quote;
     const sellLevels = q?.sellOrderLevels ?? [];
     const buyLevels = q?.buyOrderLevels ?? [];
-    const step = this.wallet.zeroDecimal || this.settings?.roundToWholeUnits ? 100 : 1;
+    const forceWhole = Boolean(this.settings?.roundToWholeUnits);
+    const step = this.wallet.zeroDecimal || forceWhole ? 100 : 1;
+    const minBuyer = getMinimumBuyerPriceCents(g.publisherFeePercent, this.wallet, forceWhole);
     const marketUrl = `https://steamcommunity.com/market/listings/${g.appid}/${encodeURIComponent(g.marketHashName)}`;
 
     const lowestSell = q?.lowestSellCents ?? null;
     const highestBuy = q?.highestBuyCents ?? null;
-    const lowestMinus1 = lowestSell !== null ? Math.max(step, lowestSell - step) : null;
+    const lowestMinus1 =
+      lowestSell !== null ? Math.max(minBuyer, lowestSell - step) : null;
     const anchorCents =
       undercut && undercut.source === 'orderbook' ? undercut.anchorPriceCents : null;
 
@@ -1446,9 +1579,9 @@ export class BatchListerUI {
   }
 
   private async fetchSingleGroupPrice(group: ItemGroup, forceRefresh: boolean): Promise<void> {
-    if (this.isRunningTask !== 'none' || !this.settings) return;
+    if (this.task.isBusy || !this.settings) return;
     group.priceStatus = 'loading';
-    this.renderTable();
+    this.updateGroupRowDom(group);
 
     try {
       const quote = await fetchMarketQuote(group.appid, group.marketHashName, this.wallet, {
@@ -1469,13 +1602,13 @@ export class BatchListerUI {
       const msg = err instanceof Error ? err.message : String(err);
       this.addLog('err', `[${group.displayName}] 查价失败：${msg}`);
     } finally {
-      this.renderTable();
+      this.updateGroupRowDom(group);
       this.renderSummary();
     }
   }
 
   private async runBatchPriceFetch(forceRefresh: boolean): Promise<void> {
-    if (this.isRunningTask !== 'none' || !this.settings) return;
+    if (this.task.isBusy || !this.settings) return;
 
     const selected = this.groups.filter((g) => g.selected);
     const targets = selected.length > 0 ? selected : this.getFilteredGroups();
@@ -1484,7 +1617,6 @@ export class BatchListerUI {
       return;
     }
 
-    // Deduplicate by appid + marketHashName so split modified items share 1 market query
     const uniqueKeyToGroups = new Map<string, ItemGroup[]>();
     for (const g of targets) {
       const key = `${g.appid}:${g.marketHashName}`;
@@ -1494,40 +1626,59 @@ export class BatchListerUI {
     }
 
     const entries = Array.from(uniqueKeyToGroups.values());
-    // Always fetch orderbook histogram so we get lowest sell + highest buy + sell_order_graph for anti-undercut detection
     const includeBuyOrder = true;
-
-    this.isRunningTask = 'pricing';
-    this.isPaused = false;
-    this.abortController = new AbortController();
-    const signal = this.abortController.signal;
-
-    this.progressCurrent = 0;
-    this.progressTotal = entries.length;
-    this.progressLabel = '正在批量查价（含卖单深度与求购）...';
-    this.renderTaskControls();
+    const settings = this.settings;
 
     this.addLog(
       'info',
-      `开始批量查价：共 ${entries.length} 种唯一物品（完整挂单簿 · 含防压价深度分析，间隔 ${this.settings.priceDelayMs}ms）`,
+      `开始批量查价：共 ${entries.length} 种唯一物品（完整挂单簿 · 含防压价深度分析，已缓存项将自动零延迟复用）`,
     );
 
     let successCount = 0;
+    let cachedHitCount = 0;
     let failCount = 0;
-    let consecutive429 = 0;
-    const max429 = this.settings.circuitBreakerMax429;
 
-    try {
-      for (let i = 0; i < entries.length; i += 1) {
-        await this.waitIfPaused(signal);
-        const groupBatch = entries[i];
+    await this.task.runQueue({
+      mode: 'pricing',
+      items: entries,
+      initialLabel: '正在批量查价（含卖单深度与求购）...',
+      circuitBreakerMax429: settings.circuitBreakerMax429,
+      getDelayMs: () => computeNextPriceDelayMs(settings),
+      onCircuitBreakerTrip: (consecutiveCount) => ({
+        progressLabel: `🛑 熔断暂停：连续 ${consecutiveCount} 次 429 限流`,
+        onTripped: () => {
+          this.addLog(
+            'warn',
+            `🛑 429 熔断保护触发：查价连续遭遇 ${consecutiveCount} 次限流，已自动暂停！建议冷却 2~5 分钟后再点击“继续”`,
+          );
+        },
+      }),
+      executeItem: async (groupBatch, _idx, signal, setProgressLabel) => {
         const sample = groupBatch[0];
+
+        // Fast-path: zero-delay instant cache reuse when not forceRefresh
+        if (!forceRefresh) {
+          const cached =
+            (sample.priceStatus === 'ready' && sample.quote ? sample.quote : null) ||
+            getCachedMarketQuote(sample.appid, sample.marketHashName, this.wallet, includeBuyOrder);
+          if (cached) {
+            for (const g of groupBatch) {
+              g.quote = cached;
+              g.priceStatus = 'ready';
+              this.updateGroupRowDom(g);
+            }
+            successCount += 1;
+            cachedHitCount += 1;
+            setProgressLabel(`已复用缓存行情：${sample.displayName}`);
+            return { skipDelay: true };
+          }
+        }
+
         for (const g of groupBatch) {
           g.priceStatus = 'loading';
+          this.updateGroupRowDom(g);
         }
-        this.progressLabel = `查价中：${sample.displayName}`;
-        this.renderTable();
-        this.renderProgress();
+        setProgressLabel(`查价中：${sample.displayName}`);
 
         try {
           const quote = await fetchMarketQuote(sample.appid, sample.marketHashName, this.wallet, {
@@ -1535,8 +1686,7 @@ export class BatchListerUI {
             forceRefresh,
             signal,
             onRateLimit: (waitMs, attempt) => {
-              this.progressLabel = `触发 429 限流，冷却 ${(waitMs / 1000).toFixed(1)}s (重试 ${attempt})...`;
-              this.renderProgress();
+              setProgressLabel(`触发 429 限流，冷却 ${(waitMs / 1000).toFixed(1)}s (重试 ${attempt})...`);
               this.addLog(
                 'warn',
                 `查价触发 Steam 429 限流，自动等待 ${(waitMs / 1000).toFixed(1)}s 后重试`,
@@ -1547,16 +1697,18 @@ export class BatchListerUI {
           for (const g of groupBatch) {
             g.quote = quote;
             g.priceStatus = 'ready';
+            this.updateGroupRowDom(g);
           }
+
           const detectedUndercut = detectPriceUndercut(quote, this.wallet, {
-            maxQty: this.settings.antiUndercutMaxQty,
-            minGapPercent: this.settings.antiUndercutMinGapPercent,
+            maxQty: settings.antiUndercutMaxQty,
+            minGapPercent: settings.antiUndercutMinGapPercent,
           });
           if (detectedUndercut) {
             if (detectedUndercut.source === 'orderbook') {
               this.addLog(
                 'warn',
-                `[疑似压价] ${sample.displayName}：最低 ${formatCents(detectedUndercut.lowestPriceCents, this.wallet)}（仅 ${detectedUndercut.undercutQty} 件），主力档 ${formatCents(detectedUndercut.anchorPriceCents, this.wallet)}（低 ${detectedUndercut.dropPercent.toFixed(1)}%）${this.settings.antiUndercutSkip ? ' → 已自动按主力档定价' : ''}`,
+                `[疑似压价] ${sample.displayName}：最低 ${formatCents(detectedUndercut.lowestPriceCents, this.wallet)}（仅 ${detectedUndercut.undercutQty} 件），主力档 ${formatCents(detectedUndercut.anchorPriceCents, this.wallet)}（低 ${detectedUndercut.dropPercent.toFixed(1)}%）${settings.antiUndercutSkip ? ' → 已自动按主力档定价' : ''}`,
               );
             } else {
               this.addLog(
@@ -1566,60 +1718,51 @@ export class BatchListerUI {
             }
           }
           successCount += 1;
-          consecutive429 = 0;
+          return {};
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') {
             for (const g of groupBatch) {
-              if (g.priceStatus === 'loading') g.priceStatus = 'idle';
+              if (g.priceStatus === 'loading') {
+                g.priceStatus = 'idle';
+                this.updateGroupRowDom(g);
+              }
             }
             throw err;
           }
           for (const g of groupBatch) {
             g.priceStatus = 'error';
+            this.updateGroupRowDom(g);
           }
           failCount += 1;
           const msg = err instanceof Error ? err.message : String(err);
           this.addLog('err', `[${sample.displayName}] 查价失败：${msg}`);
-
-          if (err instanceof SteamRateLimitError) {
-            consecutive429 += 1;
-            if (max429 > 0 && consecutive429 >= max429 && i < entries.length - 1) {
-              this.isPaused = true;
-              this.progressLabel = `🛑 熔断暂停：连续 ${consecutive429} 次 429 限流`;
-              this.addLog(
-                'warn',
-                `🛑 429 熔断保护触发：查价连续遭遇 ${consecutive429} 次限流，已自动暂停！建议冷却 2~5 分钟后再点击“继续”`,
-              );
-              this.renderTaskControls();
-              consecutive429 = 0;
-            }
-          }
+          return { rateLimited: err instanceof SteamRateLimitError };
         }
-
-        this.progressCurrent = i + 1;
-        this.renderTable();
+      },
+      onStepSettled: () => {
         this.renderSummary();
-        this.renderProgress();
-
-        if (i < entries.length - 1) {
-          const waitMs = computeNextPriceDelayMs(this.settings);
-          await sleepWithAbort(waitMs, signal);
-        }
-      }
-
-      this.addLog('ok', `批量查价结束：成功 ${successCount} 项，失败 ${failCount} 项`);
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        this.addLog('warn', `批量查价已手动停止（已完成 ${this.progressCurrent}/${this.progressTotal}）`);
-      } else {
+      },
+      onCompleted: () => {
+        this.addLog(
+          'ok',
+          `批量查价结束：成功 ${successCount} 项${cachedHitCount > 0 ? `（含缓存秒回 ${cachedHitCount} 项）` : ''}，失败 ${failCount} 项`,
+        );
+      },
+      onAborted: (done, total) => {
+        this.addLog('warn', `批量查价已手动停止（已完成 ${done}/${total}）`);
+      },
+      onError: (err) => {
         this.addLog('err', `批量查价异常中断：${err instanceof Error ? err.message : String(err)}`);
-      }
-    } finally {
-      this.isRunningTask = 'none';
-      this.isPaused = false;
-      this.abortController = null;
-      this.renderAll();
+      },
+      onStateChange: () => {
+        this.renderTaskControls();
+      },
+    });
+
+    if (this.sortMode !== 'default' || this.quickFilter !== 'all') {
+      this.renderTable();
     }
+    this.renderSummary();
   }
 
   private openOfficialMultisell(): void {
@@ -1637,7 +1780,6 @@ export class BatchListerUI {
       return;
     }
 
-    // Group by appid + contextid (multisell URL operates on one appid + contextid at a time)
     const primary = pool[0];
     const sameContext = pool.filter(
       (g) => g.appid === primary.appid && g.contextid === primary.contextid,
@@ -1645,7 +1787,7 @@ export class BatchListerUI {
 
     const entries = sameContext.map((g) => ({
       marketHashName: g.marketHashName,
-      quantity: Math.max(1, Math.min(g.assets.length, g.quantityToSell)),
+      quantity: Math.max(1, Math.min(getGroupTotalUnits(g), g.quantityToSell)),
     }));
 
     const url = buildSteamMultisellUrl(primary.appid, primary.contextid, entries, 25);
@@ -1672,6 +1814,7 @@ export class BatchListerUI {
     undercutSkippedCount: number;
     undercutRiskItems: Array<{ name: string; lowestCents: number; anchorCents: number; dropPercent: number; qtyText: string }>;
     abnormalLowItems: Array<{ name: string; buyerPaysCents: number; lowestSellCents: number; ratioPercent: number }>;
+    costLossItems: Array<{ name: string; costCny: number; sellerCny: number; ratioFormatted: string }>;
     totalBuyerCents: number;
     totalSellerCents: number;
   } {
@@ -1690,6 +1833,12 @@ export class BatchListerUI {
       lowestSellCents: number;
       ratioPercent: number;
     }> = [];
+    const costLossItems: Array<{
+      name: string;
+      costCny: number;
+      sellerCny: number;
+      ratioFormatted: string;
+    }> = [];
     let modifiedCount = 0;
     let highValueCount = 0;
     let undercutSkippedCount = 0;
@@ -1698,6 +1847,7 @@ export class BatchListerUI {
 
     const threshold = this.settings?.highValueThresholdCents ?? 10000;
     const lowWarnPct = this.settings?.lowPriceWarnPercent ?? 70;
+    const fx = this.getEffectiveFxRate();
     const strategyUsesLowest =
       this.settings?.strategy === 'lowest_sell' ||
       this.settings?.strategy === 'lowest_sell_minus_1' ||
@@ -1713,9 +1863,25 @@ export class BatchListerUI {
         continue;
       }
 
-      const qty = Math.max(1, Math.min(group.assets.length, group.quantityToSell));
+      const totalAvailable = getGroupTotalUnits(group);
+      const qty = Math.max(1, Math.min(totalAvailable, group.quantityToSell));
       if (group.hasModifier) modifiedCount += qty;
-      if (threshold > 0 && calc.buyerPaysCents >= threshold) highValueCount += qty;
+      if (isHighValueListing(calc.buyerPaysCents, threshold, this.wallet, fx)) {
+        highValueCount += qty;
+      }
+
+      if (group.costPriceCny !== null && group.costPriceCny > 0) {
+        const unitSellerCny = centsToCnyYuan(calc.sellerReceivesCents, fx);
+        const br = calculateBalanceRatio(group.costPriceCny, unitSellerCny);
+        if (br && unitSellerCny !== null && br.ratio > 1.0) {
+          costLossItems.push({
+            name: group.displayName,
+            costCny: group.costPriceCny,
+            sellerCny: unitSellerCny,
+            ratioFormatted: br.formatted,
+          });
+        }
+      }
 
       const undercut = this.getGroupUndercut(group);
       if (undercut && group.manualBuyerPriceCents === null && strategyUsesLowest) {
@@ -1751,15 +1917,20 @@ export class BatchListerUI {
           ? '单行手动价'
           : getStrategyLabel(activeStrategy, this.getCustomPriceOptions());
 
-      for (let i = 0; i < qty; i += 1) {
+      let remaining = qty;
+      for (let i = 0; i < group.assets.length && remaining > 0; i += 1) {
         const asset = group.assets[i];
+        const assetUnits = Math.max(1, asset.amount || 1);
+        const sellUnits = Math.min(remaining, assetUnits);
+        remaining -= sellUnits;
+
         plan.push({
           groupKey: group.groupKey,
           appid: asset.appid,
           appName: this.currentAppName,
           contextid: asset.contextid,
           assetid: asset.assetid,
-          amount: 1,
+          amount: sellUnits,
           marketHashName: group.marketHashName,
           displayName: group.displayName,
           buyerPaysCents: calc.buyerPaysCents,
@@ -1768,8 +1939,8 @@ export class BatchListerUI {
           strategy: activeStrategy,
           strategyLabel,
         });
-        totalBuyerCents += calc.buyerPaysCents;
-        totalSellerCents += calc.sellerReceivesCents;
+        totalBuyerCents += calc.buyerPaysCents * sellUnits;
+        totalSellerCents += calc.sellerReceivesCents * sellUnits;
       }
     }
 
@@ -1781,13 +1952,14 @@ export class BatchListerUI {
       undercutSkippedCount,
       undercutRiskItems,
       abnormalLowItems,
+      costLossItems,
       totalBuyerCents,
       totalSellerCents,
     };
   }
 
   private openSellConfirmationModal(): void {
-    if (this.isRunningTask !== 'none' || !this.settings) return;
+    if (this.task.isBusy || !this.settings) return;
 
     const ctx = resolveSteamPageContext();
     if (!ctx.sessionId) {
@@ -1811,6 +1983,9 @@ export class BatchListerUI {
     const modalBody = document.getElementById('smbl-modal-body');
     if (!modalBody) return;
 
+    const fx = this.getEffectiveFxRate();
+    const isNonCny = this.wallet.currencyCode !== 'CNY';
+
     const warnings: string[] = [];
     if (summary.missingPriceGroups.length > 0) {
       warnings.push(
@@ -1821,26 +1996,28 @@ export class BatchListerUI {
       warnings.push(`注意：包含 ${summary.modifiedCount} 件带印花 / 改名 / 宝石等特殊修饰的物品！`);
     }
     if (summary.highValueCount > 0) {
+      const threshDesc =
+        this.wallet.currencyCode === 'CNY' || fx !== null
+          ? formatCnyYuan(this.settings.highValueThresholdCents / 100)
+          : formatCents(this.settings.highValueThresholdCents, this.wallet);
       warnings.push(
-        `高价提醒：包含 ${summary.highValueCount} 件单价达到或超过 ${formatCents(this.settings.highValueThresholdCents, this.wallet)} 的物品！`,
+        `高价提醒：包含 ${summary.highValueCount} 件单价达到或超过 ${threshDesc} 的物品！`,
       );
     }
 
-    // Group preview lines
     const previewMap = new Map<
       string,
       { name: string; count: number; buyer: number; seller: number; costCny: number | null }
     >();
-    const groupByKey = new Map(this.groups.map((g) => [g.groupKey, g]));
     for (const item of summary.plan) {
       const existing = previewMap.get(item.groupKey);
       if (existing) {
-        existing.count += 1;
+        existing.count += item.amount;
       } else {
-        const g = groupByKey.get(item.groupKey);
+        const g = this.groupMap.get(item.groupKey);
         previewMap.set(item.groupKey, {
           name: item.displayName,
-          count: 1,
+          count: item.amount,
           buyer: item.buyerPaysCents,
           seller: item.sellerReceivesCents,
           costCny: g?.costPriceCny ?? null,
@@ -1848,8 +2025,7 @@ export class BatchListerUI {
       }
     }
 
-    const fx = this.getEffectiveFxRate();
-    const isNonCny = this.wallet.currencyCode !== 'CNY';
+    const totalPlannedUnits = summary.plan.reduce((s, it) => s + it.amount, 0);
     const totalBuyerCny = centsToCnyYuan(summary.totalBuyerCents, fx);
     const totalSellerCny = centsToCnyYuan(summary.totalSellerCents, fx);
 
@@ -1887,7 +2063,7 @@ export class BatchListerUI {
       <div style="margin-top:4px;font-size:12px;color:#86efac;">防风控节奏：${escapeHtml(pacingDesc)}</div>
       ${fxLine}
       <div style="margin-top:6px;">
-        即将上架：<strong>${summary.plan.length}</strong> 件 ｜
+        即将上架：<strong>${totalPlannedUnits}</strong> 件 ｜
         预计买家总付：<strong class="smbl-price-sell">${escapeHtml(formatCents(summary.totalBuyerCents, this.wallet))}</strong>${isNonCny && totalBuyerCny !== null ? ` <span class="smbl-muted">(≈${escapeHtml(formatCnyYuan(totalBuyerCny))})</span>` : ''} ｜
         预计实收总额：<strong class="smbl-price-net">${escapeHtml(formatCents(summary.totalSellerCents, this.wallet))}</strong>${isNonCny && totalSellerCny !== null ? ` <span class="smbl-muted">(≈${escapeHtml(formatCnyYuan(totalSellerCny))})</span>` : ''}
       </div>
@@ -1896,13 +2072,32 @@ export class BatchListerUI {
           ? `<div style="margin-top:4px;font-size:12.5px;">
               已填成本合计：<strong>${escapeHtml(formatCnyYuan(costCoveredCostCny))}</strong> ｜
               对应实收：<strong>${escapeHtml(formatCnyYuan(costCoveredSellerCny))}</strong> ｜
-              综合余额率：<strong class="${overallRatio.ratio <= 0.72 ? 'smbl-ratio-good' : overallRatio.ratio <= 0.85 ? 'smbl-ratio-mid' : 'smbl-ratio-warn'}">${overallRatio.formatted}</strong>
+              综合余额率：<strong class="${getBalanceRatioClass(overallRatio.ratio)}">${overallRatio.formatted}</strong>
             </div>`
           : ''
       }
       ${
         summary.undercutSkippedCount > 0
           ? `<div style="margin-top:6px;font-size:12px;color:#86efac;">🛡 防压价已生效：自动跳过 ${summary.undercutSkippedCount} 组疑似压价挂单，已按主力参考档定价。</div>`
+          : ''
+      }
+      ${
+        summary.costLossItems.length > 0
+          ? `<div style="margin-top:8px;padding:8px 10px;border-radius:4px;background:rgba(220,38,38,0.18);border:1px solid rgba(248,113,113,0.55);color:#fecaca;">
+              <div><strong>💸 成本倒挂预警（共 ${summary.costLossItems.length} 组预计实收低于填报成本价，余额率 &gt; 1.000）：</strong></div>
+              ${summary.costLossItems
+                .slice(0, 5)
+                .map(
+                  (it) =>
+                    `<div style="font-size:12px;margin-top:2px;">• ${escapeHtml(it.name)}：成本 ${escapeHtml(formatCnyYuan(it.costCny))} &gt; 实收 ${escapeHtml(formatCnyYuan(it.sellerCny))}（余额率 ${escapeHtml(it.ratioFormatted)}）</div>`,
+                )
+                .join('')}
+              ${
+                summary.costLossItems.length > 5
+                  ? `<div style="font-size:11.5px;margin-top:2px;">... 其余 ${summary.costLossItems.length - 5} 组请仔细核对</div>`
+                  : ''
+              }
+            </div>`
           : ''
       }
       ${
@@ -1980,14 +2175,15 @@ export class BatchListerUI {
   }
 
   private async runRetryFailedQueue(): Promise<void> {
-    if (this.failedQueue.length === 0 || this.isRunningTask !== 'none') return;
+    if (this.failedQueue.length === 0 || this.task.isBusy) return;
     const retryItems = [...this.failedQueue];
     this.failedQueue = [];
     await this.executeSellPlan(retryItems);
   }
 
   private async executeSellPlan(plan: FailedSellItem[]): Promise<void> {
-    if (!this.settings) return;
+    if (!this.settings || plan.length === 0) return;
+    const settings = this.settings;
     const ctx = resolveSteamPageContext();
     const sessionId = ctx.sessionId;
     if (!sessionId) {
@@ -1995,204 +2191,169 @@ export class BatchListerUI {
       return;
     }
 
-    this.isRunningTask = 'selling';
-    this.isPaused = false;
-    this.isResting = false;
-    this.skipCurrentRest = false;
-    this.abortController = new AbortController();
-    const signal = this.abortController.signal;
-
-    this.progressCurrent = 0;
-    this.progressTotal = plan.length;
-    this.progressLabel = '正在批量上架...';
-    this.renderTaskControls();
-
-    const modeLog = this.settings.humanMode
-      ? `🛡 拟真模式 ${(this.settings.sellDelayMinMs / 1000).toFixed(1)}~${(this.settings.sellDelayMaxMs / 1000).toFixed(1)}s`
-      : `固定间隔 ${this.settings.sellDelayMs}ms`;
-    this.addLog('info', `开始批量上架：共 ${plan.length} 件物品（${modeLog}）`);
+    const modeLog = settings.humanMode
+      ? `🛡 拟真模式 ${(settings.sellDelayMinMs / 1000).toFixed(1)}~${(settings.sellDelayMaxMs / 1000).toFixed(1)}s`
+      : `固定间隔 ${settings.sellDelayMs}ms`;
+    this.addLog('info', `开始批量上架：共 ${plan.length} 笔挂单（${modeLog}）`);
 
     let listedDirect = 0;
     let listedNeedConfirm = 0;
-    let consecutive429 = 0;
-    let batchProcessedSinceRest = 0;
-    const max429 = this.settings.circuitBreakerMax429;
     const newFailed: FailedSellItem[] = [];
 
     try {
-      for (let i = 0; i < plan.length; i += 1) {
-        await this.waitIfPaused(signal);
-        const task = plan[i];
-        this.progressLabel = `上架中 (${i + 1}/${plan.length})：${task.displayName}`;
-        this.renderProgress();
-
-        const res = await listItemOnMarket({
-          sessionId,
-          appid: task.appid,
-          contextid: task.contextid,
-          assetid: task.assetid,
-          amount: task.amount,
-          sellerReceivesCents: task.sellerReceivesCents,
-          signal,
-          onRateLimit: (waitMs, attempt) => {
-            this.progressLabel = `上架触发限流，冷却 ${(waitMs / 1000).toFixed(1)}s (重试 ${attempt})...`;
-            this.renderProgress();
-            this.addLog('warn', `上架触发 Steam 限流，等待 ${(waitMs / 1000).toFixed(1)}s 后重试`);
-          },
-        });
-
-        if (res.ok) {
-          consecutive429 = 0;
-          batchProcessedSinceRest += 1;
-          const fx = this.getEffectiveFxRate();
-          const netCny = centsToCnyYuan(task.sellerReceivesCents, fx);
-          const cnyNote =
-            this.wallet.currencyCode !== 'CNY' && netCny !== null
-              ? ` ≈ ${formatCnyYuan(netCny)}`
-              : '';
-          if (res.requiresConfirmation) {
-            listedNeedConfirm += 1;
-            this.addLog(
-              'ok',
-              `[待令牌确认] ${task.displayName} | 标价 ${formatCents(task.buyerPaysCents, this.wallet)} / 实收 ${formatCents(task.sellerReceivesCents, this.wallet)}${cnyNote} (price=${task.sellerReceivesCents})`,
-            );
-          } else {
-            listedDirect += 1;
-            this.addLog(
-              'ok',
-              `[已上架] ${task.displayName} | 标价 ${formatCents(task.buyerPaysCents, this.wallet)} / 实收 ${formatCents(task.sellerReceivesCents, this.wallet)}${cnyNote} (price=${task.sellerReceivesCents})`,
-            );
-          }
-          const record = createHistoryRecord({
-            appid: task.appid,
-            appName: task.appName,
-            contextid: task.contextid,
-            assetid: task.assetid,
-            marketHashName: task.marketHashName,
-            displayName: task.displayName,
-            amount: task.amount,
-            wallet: this.wallet,
-            buyerPaysCents: task.buyerPaysCents,
-            sellerReceivesCents: task.sellerReceivesCents,
-            fxRateToCny: fx,
-            costPriceCny: task.costPriceCny,
-            strategy: task.strategy,
-            strategyLabel: task.strategyLabel,
-          });
-          this.historyRecords.unshift(record);
-          this.scheduleHistorySave();
-          this.renderHistoryTabBadge();
-          this.removeSoldAssetFromGroups(task.groupKey, task.assetid);
-        } else {
-          newFailed.push(task);
-          this.addLog('err', `[失败] ${task.displayName}：${res.message}`);
-
-          if (res.rateLimited) {
-            consecutive429 += 1;
-            if (max429 > 0 && consecutive429 >= max429 && i < plan.length - 1) {
-              this.isPaused = true;
-              this.progressLabel = `🛑 熔断暂停：连续 ${consecutive429} 次限流`;
-              this.addLog(
-                'warn',
-                `🛑 429 熔断保护触发：上架连续遭遇 ${consecutive429} 次 Steam 限流，已自动暂停队列！建议冷却 3~5 分钟后再点击“继续”`,
-              );
-              this.renderTaskControls();
-              consecutive429 = 0;
-            }
-          }
-        }
-
-        this.progressCurrent = i + 1;
-        this.renderTable();
-        this.renderSummary();
-        this.renderProgress();
-
-        if (i < plan.length - 1) {
-          // Batch rest in human mode after every N successful listings
-          if (
-            this.settings.humanMode &&
-            this.settings.batchRestEvery > 0 &&
-            batchProcessedSinceRest >= this.settings.batchRestEvery &&
-            !this.isPaused
-          ) {
-            batchProcessedSinceRest = 0;
-            const restMs = computeBatchRestMs(this.settings);
-            const restSec = Math.round(restMs / 1000);
-            this.isResting = true;
-            this.skipCurrentRest = false;
-            this.addLog(
-              'info',
-              `🛡 拟真分批休眠：本批已上架 ${this.settings.batchRestEvery} 件，自动休息 ${restSec}s（期间可到手机端确认令牌，或点“跳过休眠”）`,
-            );
-            this.renderTaskControls();
-            try {
-              await sleepCountdownWithSkip(restMs, {
-                signal,
-                shouldSkip: () => this.skipCurrentRest,
-                onTick: (remSec) => {
-                  this.progressLabel = `🛡 拟真分批休眠中：剩余 ${remSec}s 后继续...`;
-                  this.renderProgress();
+      await this.task.runQueue({
+        mode: 'selling',
+        items: plan,
+        initialLabel: '正在批量上架...',
+        circuitBreakerMax429: settings.circuitBreakerMax429,
+        getDelayMs: () => computeNextSellDelayMs(settings),
+        getWaitLabel: (waitMs) =>
+          settings.humanMode ? `🛡 等待下一次上架 (${(waitMs / 1000).toFixed(1)}s)...` : null,
+        batchRest:
+          settings.humanMode && settings.batchRestEvery > 0
+            ? {
+                every: settings.batchRestEvery,
+                getRestMs: () => computeBatchRestMs(settings),
+                onRestStart: (every, restSec) => {
+                  this.addLog(
+                    'info',
+                    `🛡 拟真分批休眠：本批已上架 ${every} 笔，自动休息 ${restSec}s（期间可到手机端确认令牌，或点“跳过休眠”）`,
+                  );
                 },
-              });
-            } finally {
-              this.isResting = false;
-              this.skipCurrentRest = false;
-              this.renderTaskControls();
-            }
-          } else {
-            const waitMs = computeNextSellDelayMs(this.settings);
-            if (this.settings.humanMode) {
-              this.progressLabel = `🛡 等待下一次上架 (${(waitMs / 1000).toFixed(1)}s)...`;
-              this.renderProgress();
-            }
-            await sleepWithAbort(waitMs, signal);
-          }
-        }
-      }
+                getRestTickLabel: (remSec) => `🛡 拟真分批休眠中：剩余 ${remSec}s 后继续...`,
+              }
+            : null,
+        onCircuitBreakerTrip: (consecutiveCount) => ({
+          progressLabel: `🛑 熔断暂停：连续 ${consecutiveCount} 次限流`,
+          onTripped: () => {
+            this.addLog(
+              'warn',
+              `🛑 429 熔断保护触发：上架连续遭遇 ${consecutiveCount} 次 Steam 限流，已自动暂停队列！建议冷却 3~5 分钟后再点击“继续”`,
+            );
+          },
+        }),
+        executeItem: async (item, idx, signal, setProgressLabel) => {
+          setProgressLabel(`上架中 (${idx + 1}/${plan.length})：${item.displayName}`);
 
-      this.addLog(
-        'ok',
-        `批量上架完成：直接上架 ${listedDirect} 件，待手机令牌确认 ${listedNeedConfirm} 件，失败 ${newFailed.length} 件`,
-      );
-      if (listedNeedConfirm > 0) {
-        this.addLog('warn', `请在手机 Steam App -> 确认 中统一确认这 ${listedNeedConfirm} 条挂单`);
-      }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        this.addLog('warn', `批量上架已停止（已处理 ${this.progressCurrent}/${this.progressTotal}）`);
-      } else {
-        this.addLog('err', `批量上架异常中断：${err instanceof Error ? err.message : String(err)}`);
-      }
+          const res = await listItemOnMarket({
+            sessionId,
+            appid: item.appid,
+            contextid: item.contextid,
+            assetid: item.assetid,
+            amount: item.amount,
+            sellerReceivesCents: item.sellerReceivesCents,
+            signal,
+            onRateLimit: (waitMs, attempt) => {
+              setProgressLabel(`上架触发限流，冷却 ${(waitMs / 1000).toFixed(1)}s (重试 ${attempt})...`);
+              this.addLog('warn', `上架触发 Steam 限流，等待 ${(waitMs / 1000).toFixed(1)}s 后重试`);
+            },
+          });
+
+          if (res.ok) {
+            const fx = this.getEffectiveFxRate();
+            const netCny = centsToCnyYuan(item.sellerReceivesCents, fx);
+            const cnyNote =
+              this.wallet.currencyCode !== 'CNY' && netCny !== null
+                ? ` ≈ ${formatCnyYuan(netCny)}`
+                : '';
+            const qtyNote = item.amount > 1 ? ` ×${item.amount}` : '';
+            if (res.requiresConfirmation) {
+              listedNeedConfirm += 1;
+              this.addLog(
+                'ok',
+                `[待令牌确认] ${item.displayName}${qtyNote} | 标价 ${formatCents(item.buyerPaysCents, this.wallet)} / 实收 ${formatCents(item.sellerReceivesCents, this.wallet)}${cnyNote} (price=${item.sellerReceivesCents})`,
+              );
+            } else {
+              listedDirect += 1;
+              this.addLog(
+                'ok',
+                `[已上架] ${item.displayName}${qtyNote} | 标价 ${formatCents(item.buyerPaysCents, this.wallet)} / 实收 ${formatCents(item.sellerReceivesCents, this.wallet)}${cnyNote} (price=${item.sellerReceivesCents})`,
+              );
+            }
+            const record = createHistoryRecord({
+              appid: item.appid,
+              appName: item.appName,
+              contextid: item.contextid,
+              assetid: item.assetid,
+              marketHashName: item.marketHashName,
+              displayName: item.displayName,
+              amount: item.amount,
+              wallet: this.wallet,
+              buyerPaysCents: item.buyerPaysCents,
+              sellerReceivesCents: item.sellerReceivesCents,
+              fxRateToCny: fx,
+              costPriceCny: item.costPriceCny,
+              strategy: item.strategy,
+              strategyLabel: item.strategyLabel,
+            });
+            this.historyRecords.unshift(record);
+            this.scheduleHistorySave();
+            this.historyView.renderTabBadge();
+            this.removeSoldAssetFromGroups(item.groupKey, item.assetid, item.amount);
+            return { countForBatchRest: true };
+          }
+
+          newFailed.push(item);
+          this.addLog('err', `[失败] ${item.displayName}：${res.message}`);
+          return { rateLimited: res.rateLimited };
+        },
+        onStepSettled: () => {
+          this.renderAppCountBadge();
+          this.renderSummary();
+        },
+        onCompleted: () => {
+          this.addLog(
+            'ok',
+            `批量上架完成：直接上架 ${listedDirect} 笔，待手机令牌确认 ${listedNeedConfirm} 笔，失败 ${newFailed.length} 笔`,
+          );
+          if (listedNeedConfirm > 0) {
+            this.addLog('warn', `请在手机 Steam App -> 确认 中统一确认这 ${listedNeedConfirm} 条挂单`);
+          }
+        },
+        onAborted: (done, total) => {
+          this.addLog('warn', `批量上架已停止（已处理 ${done}/${total}）`);
+        },
+        onError: (err) => {
+          this.addLog('err', `批量上架异常中断：${err instanceof Error ? err.message : String(err)}`);
+        },
+        onStateChange: () => {
+          this.renderTaskControls();
+        },
+      });
     } finally {
       await this.flushHistorySave();
       this.failedQueue = newFailed;
-      this.isRunningTask = 'none';
-      this.isPaused = false;
-      this.isResting = false;
-      this.skipCurrentRest = false;
-      this.abortController = null;
       this.renderAll();
     }
   }
 
-  private removeSoldAssetFromGroups(groupKey: string, assetid: string): void {
-    const idx = this.groups.findIndex((g) => g.groupKey === groupKey);
-    if (idx === -1) return;
-    const group = this.groups[idx];
-    group.assets = group.assets.filter((a) => a.assetid !== assetid);
-    if (group.assets.length === 0) {
-      this.groups.splice(idx, 1);
-    } else if (group.quantityToSell > group.assets.length) {
-      group.quantityToSell = group.assets.length;
+  private removeSoldAssetFromGroups(groupKey: string, assetid: string, soldAmount = 1): void {
+    const group = this.groupMap.get(groupKey);
+    if (!group) return;
+
+    const targetAsset = group.assets.find((a) => a.assetid === assetid);
+    if (targetAsset) {
+      targetAsset.amount = Math.max(0, (targetAsset.amount || 1) - Math.max(1, soldAmount));
+    }
+    group.assets = group.assets.filter((a) => (a.amount ?? 1) > 0);
+
+    const totalRemaining = getGroupTotalUnits(group);
+    if (group.assets.length === 0 || totalRemaining <= 0) {
+      this.groupMap.delete(groupKey);
+      this.expandedGroupKeys.delete(groupKey);
+      const idx = this.groups.indexOf(group);
+      if (idx !== -1) this.groups.splice(idx, 1);
+      this.removeGroupRowsFromDom(groupKey);
+    } else {
+      if (group.quantityToSell > totalRemaining) {
+        group.quantityToSell = totalRemaining;
+      }
+      this.updateGroupRowDom(group);
     }
   }
 
-  private addLog(level: LogEntry['level'], text: string): void {
-    this.logs.push({ time: nowTimeStr(), level, text });
-    if (this.logs.length > 300) {
-      this.logs.splice(0, this.logs.length - 300);
-    }
-    this.renderLogs();
+  private addLog(level: LogLevel, text: string): void {
+    this.logger.add(level, text);
   }
 
   private syncSettingsControls(): void {
@@ -2373,15 +2534,256 @@ export class BatchListerUI {
       .join('');
   }
 
+  private renderAppCountBadge(): void {
+    const appBadge = document.getElementById('smbl-app-badge');
+    if (appBadge && !this.isScanning) {
+      const totalMarketable = this.groups.reduce((acc, g) => acc + getGroupTotalUnits(g), 0);
+      appBadge.textContent = `${this.currentAppName} · 可上架 ${totalMarketable} 件 (${this.groups.length} 组)`;
+    }
+  }
+
+  private buildGroupRowHtml(g: ItemGroup): string {
+    const threshold = this.settings?.highValueThresholdCents ?? 10000;
+    const busy = this.task.isBusy;
+    const fx = this.getEffectiveFxRate();
+    const isNonCny = this.wallet.currencyCode !== 'CNY';
+
+    const calc = this.getEffectivePrice(g);
+    const isHighValue = Boolean(
+      calc && isHighValueListing(calc.buyerPaysCents, threshold, this.wallet, fx),
+    );
+    const isManual = g.manualBuyerPriceCents !== null;
+    const inputVal = isManual
+      ? centsToInputValue(g.manualBuyerPriceCents, this.wallet)
+      : calc
+        ? centsToInputValue(calc.buyerPaysCents, this.wallet)
+        : '';
+    const hasFeeSnapGap = Boolean(
+      isManual && calc && g.manualBuyerPriceCents !== calc.buyerPaysCents,
+    );
+
+    const buyerCny = calc ? centsToCnyYuan(calc.buyerPaysCents, fx) : null;
+    const sellerCny = calc ? centsToCnyYuan(calc.sellerReceivesCents, fx) : null;
+    const balanceRatio = calculateBalanceRatio(g.costPriceCny, sellerCny);
+    const ratioCls = getBalanceRatioClass(balanceRatio?.ratio);
+
+    const costInputVal = g.costPriceCny !== null ? String(g.costPriceCny) : '';
+    const totalUnits = getGroupTotalUnits(g);
+
+    const lowestSellText =
+      g.priceStatus === 'loading'
+        ? '查价中...'
+        : g.priceStatus === 'error'
+          ? '失败'
+          : formatCents(g.quote?.lowestSellCents, this.wallet);
+
+    const highestBuyText =
+      g.priceStatus === 'loading'
+        ? '...'
+        : g.quote?.source === 'overview' && g.quote.highestBuyCents === null
+          ? '未查'
+          : formatCents(g.quote?.highestBuyCents, this.wallet);
+
+    const undercut = this.getGroupUndercut(g);
+    const depthTooltip = formatSellDepthTooltip(g.quote, this.wallet, undercut);
+    const undercutSkipped = Boolean(
+      undercut &&
+        undercut.source === 'orderbook' &&
+        this.settings?.antiUndercutSkip &&
+        g.manualBuyerPriceCents === null,
+    );
+
+    const badges: string[] = [];
+    if (g.commodity && totalUnits > 1) {
+      badges.push(
+        `<span class="smbl-badge smbl-badge-ok" title="支持 Steam 官方批量出售 /market/multisell">大宗</span>`,
+      );
+    }
+    if (undercut) {
+      if (undercut.source === 'orderbook') {
+        const label = undercutSkipped
+          ? `🛡 已避压价(前${undercut.undercutQty}件低${undercut.dropPercent.toFixed(0)}%)`
+          : `⚠ 疑似压价(前${undercut.undercutQty}件低${undercut.dropPercent.toFixed(0)}%)`;
+        badges.push(
+          `<span class="smbl-badge ${undercutSkipped ? 'smbl-badge-ok' : 'smbl-badge-warn'}" title="${escapeHtml(depthTooltip)}">${escapeHtml(label)}</span>`,
+        );
+      } else {
+        badges.push(
+          `<span class="smbl-badge smbl-badge-warn" title="${escapeHtml(depthTooltip)}">⚠ 低于中位价(-${undercut.dropPercent.toFixed(0)}%)</span>`,
+        );
+      }
+    }
+    if (g.hasModifier) {
+      const modTitle =
+        g.modifierDetails && g.modifierDetails.length > 0
+          ? g.modifierDetails.join('\n')
+          : g.modifierHints.join(' / ');
+      badges.push(
+        `<span class="smbl-badge smbl-badge-warn" title="${escapeHtml(modTitle)}">⚠ ${escapeHtml(g.modifierHints.join('/'))}</span>`,
+      );
+    }
+    if (isHighValue) {
+      badges.push(`<span class="smbl-badge smbl-badge-danger">高价</span>`);
+    }
+    const lowCheck = calc
+      ? checkAbnormalLowPrice(
+          calc.buyerPaysCents,
+          g.quote,
+          this.settings?.lowPriceWarnPercent ?? 70,
+        )
+      : null;
+    if (lowCheck) {
+      badges.push(
+        `<span class="smbl-badge smbl-badge-danger" title="低于市场最低卖价（仅 ${lowCheck.ratioPercent}%）">⚠ 低价(${lowCheck.ratioPercent}%)</span>`,
+      );
+    }
+    if (g.typeText) {
+      badges.push(`<span>${escapeHtml(g.typeText)}</span>`);
+    }
+
+    const isExpanded = this.expandedGroupKeys.has(g.groupKey);
+    const drawerRowHtml = isExpanded ? this.renderGroupDepthDrawerRow(g, undercut, busy) : '';
+
+    return `
+      <tr data-group-key="${escapeHtml(g.groupKey)}" class="${g.selected ? 'smbl-row-selected' : ''}">
+        <td style="text-align:center;">
+          <input type="checkbox" class="smbl-row-check" ${g.selected ? 'checked' : ''} ${busy ? 'disabled' : ''} />
+        </td>
+        <td>
+          <div class="smbl-item-cell">
+            ${g.iconUrl ? `<img class="smbl-item-icon" src="${escapeHtml(g.iconUrl)}" alt="" loading="lazy" />` : ''}
+            <div class="smbl-item-meta">
+              <div class="smbl-item-name" style="color:${escapeHtml(g.nameColor)};" title="${escapeHtml(g.marketHashName)}">
+                ${escapeHtml(g.displayName)}
+              </div>
+              <div class="smbl-item-sub">${badges.join('')}</div>
+            </div>
+          </div>
+        </td>
+        <td class="smbl-num" style="overflow:visible;text-overflow:clip;">
+          <div class="smbl-qty-wrap">
+            <input type="number" class="smbl-qty-input" min="1" max="${totalUnits}" value="${g.quantityToSell}" ${busy || totalUnits <= 1 ? 'disabled' : ''} />
+            <span class="smbl-muted">/ ${totalUnits}</span>
+          </div>
+        </td>
+        <td class="smbl-num smbl-depth-cell" title="${escapeHtml(depthTooltip)}（点击展开完整出售/购买价格表）">
+          <div class="smbl-price-sell${undercutSkipped ? ' smbl-price-struck' : ''}">${escapeHtml(lowestSellText)}</div>
+          ${
+            undercut
+              ? `<div class="smbl-anchor-sub${undercutSkipped ? ' smbl-anchor-active' : ''}">${
+                  undercut.source === 'orderbook'
+                    ? `主力 ${escapeHtml(formatCents(undercut.anchorPriceCents, this.wallet))}`
+                    : `中位 ${escapeHtml(formatCents(undercut.anchorPriceCents, this.wallet))}`
+                }</div>`
+              : ''
+          }
+        </td>
+        <td class="smbl-num smbl-price-buy">${escapeHtml(highestBuyText)}</td>
+        <td class="smbl-num">
+          <div>
+            <input type="number" step="${this.wallet.zeroDecimal || this.settings?.roundToWholeUnits ? '1' : '0.01'}" min="0" class="smbl-price-input${isManual ? ' smbl-manual' : ''}" value="${escapeHtml(inputVal)}" placeholder="未查价" ${busy ? 'disabled' : ''} />
+            ${
+              isManual
+                ? `<button type="button" class="smbl-btn smbl-btn-ghost" data-action="reset-manual" title="恢复策略价" style="padding:2px 4px;font-size:11px;">↺</button>`
+                : ''
+            }
+          </div>
+          ${
+            hasFeeSnapGap && calc
+              ? `<div class="smbl-fee-snap-hint" title="Steam 手续费最小单位取整后买家实际支付金额">实际标价 ${escapeHtml(formatCents(calc.buyerPaysCents, this.wallet))}</div>`
+              : ''
+          }
+          ${
+            isNonCny && buyerCny !== null
+              ? `<div class="smbl-cny-sub">≈ ${escapeHtml(formatCnyYuan(buyerCny))}</div>`
+              : ''
+          }
+        </td>
+        <td class="smbl-num">
+          <div class="smbl-price-net">${escapeHtml(formatCents(calc?.sellerReceivesCents, this.wallet))}</div>
+          ${
+            isNonCny && sellerCny !== null
+              ? `<div class="smbl-cny-sub">≈ ${escapeHtml(formatCnyYuan(sellerCny))}</div>`
+              : ''
+          }
+        </td>
+        <td class="smbl-num">
+          <input type="number" step="0.01" min="0" class="smbl-cost-input" value="${escapeHtml(costInputVal)}" placeholder="选填 ¥" title="填入单件饰品成本价（人民币）自动计算余额率" ${busy ? 'disabled' : ''} />
+        </td>
+        <td class="smbl-num ${ratioCls}" title="${balanceRatio ? `成本 ¥${g.costPriceCny} ÷ 实收 ${formatCnyYuan(sellerCny)} = ${balanceRatio.formatted}` : '填入成本价后自动计算'}">
+          ${balanceRatio ? balanceRatio.formatted : '--'}
+        </td>
+        <td style="text-align:center;white-space:nowrap;">
+          <button type="button" class="smbl-expand-btn${isExpanded ? ' smbl-expanded' : ''}" data-action="toggle-depth" title="${isExpanded ? '收起出售/购买价格数量表' : '展开出售/购买前10档价格数量表'}" style="margin-right:4px;">${isExpanded ? '▼' : '▶'}</button>
+          <button type="button" class="smbl-btn" data-action="fetch-one" title="查询此物品完整挂单价" style="padding:3px 7px;" ${busy ? 'disabled' : ''}>查</button>
+        </td>
+      </tr>
+      ${drawerRowHtml}
+    `;
+  }
+
+  private findGroupDomRows(tbody: HTMLElement, groupKey: string): HTMLTableRowElement[] {
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(groupKey)
+        : groupKey.replace(/(["\\])/g, '\\$1');
+    return Array.from(tbody.querySelectorAll<HTMLTableRowElement>(`tr[data-group-key="${escaped}"]`));
+  }
+
+  private removeGroupRowsFromDom(groupKey: string): void {
+    const tbody = document.getElementById('smbl-tbody');
+    if (!tbody) return;
+    const rows = this.findGroupDomRows(tbody, groupKey);
+    for (const r of rows) r.remove();
+    if (this.groups.length === 0) {
+      this.renderTable();
+    }
+  }
+
+  /**
+   * Patches only the target group's `<tr>` (+ optional expanded drawer row) in O(1),
+   * preserving focus when the user Tabs between inputs inside the same row or adjacent rows.
+   */
+  private updateGroupRowDom(group: ItemGroup): void {
+    const tbody = document.getElementById('smbl-tbody');
+    if (!tbody) return;
+    const existingRows = this.findGroupDomRows(tbody, group.groupKey);
+    if (existingRows.length === 0) return;
+
+    // Remember focused control selector if focus is currently inside this row (e.g. Tabbed to .smbl-cost-input)
+    let focusRestoreSelector: string | null = null;
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (activeEl && existingRows.some((row) => row.contains(activeEl))) {
+      if (activeEl.classList.contains('smbl-cost-input')) focusRestoreSelector = '.smbl-cost-input';
+      else if (activeEl.classList.contains('smbl-price-input')) focusRestoreSelector = '.smbl-price-input';
+      else if (activeEl.classList.contains('smbl-qty-input')) focusRestoreSelector = '.smbl-qty-input';
+      else if (activeEl.classList.contains('smbl-row-check')) focusRestoreSelector = '.smbl-row-check';
+      else if (activeEl instanceof HTMLButtonElement && activeEl.dataset.action) {
+        focusRestoreSelector = `button[data-action="${activeEl.dataset.action}"]`;
+      }
+    }
+
+    const tpl = document.createElement('template');
+    tpl.innerHTML = this.buildGroupRowHtml(group).trim();
+    const newMainRow = tpl.content.firstElementChild as HTMLElement | null;
+
+    const anchor = existingRows[0];
+    anchor.before(tpl.content);
+    for (const r of existingRows) {
+      r.remove();
+    }
+
+    if (focusRestoreSelector && newMainRow) {
+      const target = newMainRow.querySelector<HTMLElement>(focusRestoreSelector);
+      target?.focus();
+    }
+  }
+
   private renderTable(): void {
     const tbody = document.getElementById('smbl-tbody');
     if (!tbody) return;
 
-    const appBadge = document.getElementById('smbl-app-badge');
-    if (appBadge && !this.isScanning) {
-      const totalMarketable = this.groups.reduce((acc, g) => acc + g.assets.length, 0);
-      appBadge.textContent = `${this.currentAppName} · 可上架 ${totalMarketable} 件 (${this.groups.length} 组)`;
-    }
+    this.renderAppCountBadge();
 
     const visible = this.getFilteredGroups();
     if (visible.length === 0) {
@@ -2393,7 +2795,7 @@ export class BatchListerUI {
                 ? '正在加载完整库存，请稍候...'
                 : this.groups.length === 0
                   ? '当前库存标签页暂无可上架物品，可点击上方游戏标签切换或点击“扫描当前库存”。'
-                  : '没有匹配当前搜索条件的物品。'
+                  : '没有匹配当前筛选或搜索条件的物品。'
             }
           </td>
         </tr>
@@ -2401,176 +2803,20 @@ export class BatchListerUI {
       return;
     }
 
-    const threshold = this.settings?.highValueThresholdCents ?? 10000;
-    const busy = this.isRunningTask !== 'none';
-    const fx = this.getEffectiveFxRate();
-    const isNonCny = this.wallet.currencyCode !== 'CNY';
+    const displaySlice = visible.slice(0, this.tableDisplayLimit);
+    const hiddenCount = visible.length - displaySlice.length;
 
-    tbody.innerHTML = visible
-      .map((g) => {
-        const calc = this.getEffectivePrice(g);
-        const isHighValue = Boolean(calc && threshold > 0 && calc.buyerPaysCents >= threshold);
-        const isManual = g.manualBuyerPriceCents !== null;
-        const inputVal = isManual
-          ? centsToInputValue(g.manualBuyerPriceCents, this.wallet)
-          : calc
-            ? centsToInputValue(calc.buyerPaysCents, this.wallet)
-            : '';
-
-        const buyerCny = calc ? centsToCnyYuan(calc.buyerPaysCents, fx) : null;
-        const sellerCny = calc ? centsToCnyYuan(calc.sellerReceivesCents, fx) : null;
-        const balanceRatio = calculateBalanceRatio(g.costPriceCny, sellerCny);
-        const ratioCls = !balanceRatio
-          ? 'smbl-muted'
-          : balanceRatio.ratio <= 0.72
-            ? 'smbl-ratio-good'
-            : balanceRatio.ratio <= 0.85
-              ? 'smbl-ratio-mid'
-              : balanceRatio.ratio <= 1.0
-                ? 'smbl-ratio-warn'
-                : 'smbl-ratio-bad';
-
-        const costInputVal = g.costPriceCny !== null ? String(g.costPriceCny) : '';
-
-        const lowestSellText =
-          g.priceStatus === 'loading'
-            ? '查价中...'
-            : g.priceStatus === 'error'
-              ? '失败'
-              : formatCents(g.quote?.lowestSellCents, this.wallet);
-
-        const highestBuyText =
-          g.priceStatus === 'loading'
-            ? '...'
-            : g.quote?.source === 'overview' && g.quote.highestBuyCents === null
-              ? '未查'
-              : formatCents(g.quote?.highestBuyCents, this.wallet);
-
-        const undercut = this.getGroupUndercut(g);
-        const depthTooltip = formatSellDepthTooltip(g.quote, this.wallet, undercut);
-        const undercutSkipped = Boolean(
-          undercut &&
-            undercut.source === 'orderbook' &&
-            this.settings?.antiUndercutSkip &&
-            g.manualBuyerPriceCents === null,
-        );
-
-        const badges: string[] = [];
-        if (g.commodity && g.assets.length > 1) {
-          badges.push(`<span class="smbl-badge smbl-badge-ok" title="支持 Steam 官方批量出售 /market/multisell">大宗</span>`);
-        }
-        if (undercut) {
-          if (undercut.source === 'orderbook') {
-            const label = undercutSkipped
-              ? `🛡 已避压价(前${undercut.undercutQty}件低${undercut.dropPercent.toFixed(0)}%)`
-              : `⚠ 疑似压价(前${undercut.undercutQty}件低${undercut.dropPercent.toFixed(0)}%)`;
-            badges.push(
-              `<span class="smbl-badge ${undercutSkipped ? 'smbl-badge-ok' : 'smbl-badge-warn'}" title="${escapeHtml(depthTooltip)}">${escapeHtml(label)}</span>`,
-            );
-          } else {
-            badges.push(
-              `<span class="smbl-badge smbl-badge-warn" title="${escapeHtml(depthTooltip)}">⚠ 低于中位价(-${undercut.dropPercent.toFixed(0)}%)</span>`,
-            );
-          }
-        }
-        if (g.hasModifier) {
-          badges.push(`<span class="smbl-badge smbl-badge-warn">⚠ ${escapeHtml(g.modifierHints.join('/'))}</span>`);
-        }
-        if (isHighValue) {
-          badges.push(`<span class="smbl-badge smbl-badge-danger">高价</span>`);
-        }
-        const lowCheck = calc
-          ? checkAbnormalLowPrice(
-              calc.buyerPaysCents,
-              g.quote,
-              this.settings?.lowPriceWarnPercent ?? 70,
-            )
-          : null;
-        if (lowCheck) {
-          badges.push(
-            `<span class="smbl-badge smbl-badge-danger" title="低于市场最低卖价（仅 ${lowCheck.ratioPercent}%）">⚠ 低价(${lowCheck.ratioPercent}%)</span>`,
-          );
-        }
-        if (g.typeText) {
-          badges.push(`<span>${escapeHtml(g.typeText)}</span>`);
-        }
-
-        const isExpanded = this.expandedGroupKeys.has(g.groupKey);
-        const drawerRowHtml = isExpanded ? this.renderGroupDepthDrawerRow(g, undercut, busy) : '';
-
-        return `
-          <tr data-group-key="${escapeHtml(g.groupKey)}" class="${g.selected ? 'smbl-row-selected' : ''}">
-            <td style="text-align:center;">
-              <input type="checkbox" class="smbl-row-check" ${g.selected ? 'checked' : ''} ${busy ? 'disabled' : ''} />
+    tbody.innerHTML =
+      displaySlice.map((g) => this.buildGroupRowHtml(g)).join('') +
+      (hiddenCount > 0
+        ? `<tr>
+            <td colspan="10" class="smbl-empty" style="padding:12px;">
+              当前已展示 ${displaySlice.length} / ${visible.length} 组物品（“全选 / 批量查价”会自动覆盖全部 ${visible.length} 组）
+              <button type="button" class="smbl-btn" data-load-more-sell="page" style="margin-left:8px;">加载更多 (+${TABLE_PAGE_SIZE} 组)</button>
+              <button type="button" class="smbl-btn smbl-btn-ghost" data-load-more-sell="all" style="margin-left:4px;">显示全部</button>
             </td>
-            <td>
-              <div class="smbl-item-cell">
-                ${g.iconUrl ? `<img class="smbl-item-icon" src="${escapeHtml(g.iconUrl)}" alt="" loading="lazy" />` : ''}
-                <div class="smbl-item-meta">
-                  <div class="smbl-item-name" style="color:${escapeHtml(g.nameColor)};" title="${escapeHtml(g.marketHashName)}">
-                    ${escapeHtml(g.displayName)}
-                  </div>
-                  <div class="smbl-item-sub">${badges.join('')}</div>
-                </div>
-              </div>
-            </td>
-            <td class="smbl-num" style="overflow:visible;text-overflow:clip;">
-              <div class="smbl-qty-wrap">
-                <input type="number" class="smbl-qty-input" min="1" max="${g.assets.length}" value="${g.quantityToSell}" ${busy || g.assets.length <= 1 ? 'disabled' : ''} />
-                <span class="smbl-muted">/ ${g.assets.length}</span>
-              </div>
-            </td>
-            <td class="smbl-num smbl-depth-cell" title="${escapeHtml(depthTooltip)}（点击展开完整出售/购买价格表）">
-              <div class="smbl-price-sell${undercutSkipped ? ' smbl-price-struck' : ''}">${escapeHtml(lowestSellText)}</div>
-              ${
-                undercut
-                  ? `<div class="smbl-anchor-sub${undercutSkipped ? ' smbl-anchor-active' : ''}">${
-                      undercut.source === 'orderbook'
-                        ? `主力 ${escapeHtml(formatCents(undercut.anchorPriceCents, this.wallet))}`
-                        : `中位 ${escapeHtml(formatCents(undercut.anchorPriceCents, this.wallet))}`
-                    }</div>`
-                  : ''
-              }
-            </td>
-            <td class="smbl-num smbl-price-buy">${escapeHtml(highestBuyText)}</td>
-            <td class="smbl-num">
-              <div>
-                <input type="number" step="${this.wallet.zeroDecimal || this.settings?.roundToWholeUnits ? '1' : '0.01'}" min="0" class="smbl-price-input${isManual ? ' smbl-manual' : ''}" value="${escapeHtml(inputVal)}" placeholder="未查价" ${busy ? 'disabled' : ''} />
-                ${
-                  isManual
-                    ? `<button type="button" class="smbl-btn smbl-btn-ghost" data-action="reset-manual" title="恢复策略价" style="padding:2px 4px;font-size:11px;">↺</button>`
-                    : ''
-                }
-              </div>
-              ${
-                isNonCny && buyerCny !== null
-                  ? `<div class="smbl-cny-sub">≈ ${escapeHtml(formatCnyYuan(buyerCny))}</div>`
-                  : ''
-              }
-            </td>
-            <td class="smbl-num">
-              <div class="smbl-price-net">${escapeHtml(formatCents(calc?.sellerReceivesCents, this.wallet))}</div>
-              ${
-                isNonCny && sellerCny !== null
-                  ? `<div class="smbl-cny-sub">≈ ${escapeHtml(formatCnyYuan(sellerCny))}</div>`
-                  : ''
-              }
-            </td>
-            <td class="smbl-num">
-              <input type="number" step="0.01" min="0" class="smbl-cost-input" value="${escapeHtml(costInputVal)}" placeholder="选填 ¥" title="填入单件饰品成本价（人民币）自动计算余额率" ${busy ? 'disabled' : ''} />
-            </td>
-            <td class="smbl-num ${ratioCls}" title="${balanceRatio ? `成本 ¥${g.costPriceCny} ÷ 实收 ${formatCnyYuan(sellerCny)} = ${balanceRatio.formatted}` : '填入成本价后自动计算'}">
-              ${balanceRatio ? balanceRatio.formatted : '--'}
-            </td>
-            <td style="text-align:center;white-space:nowrap;">
-              <button type="button" class="smbl-expand-btn${isExpanded ? ' smbl-expanded' : ''}" data-action="toggle-depth" title="${isExpanded ? '收起出售/购买价格数量表' : '展开出售/购买前10档价格数量表'}" style="margin-right:4px;">${isExpanded ? '▼' : '▶'}</button>
-              <button type="button" class="smbl-btn" data-action="fetch-one" title="查询此物品完整挂单价" style="padding:3px 7px;" ${busy ? 'disabled' : ''}>查</button>
-            </td>
-          </tr>
-          ${drawerRowHtml}
-        `;
-      })
-      .join('');
+          </tr>`
+        : '');
   }
 
   private renderSummary(): void {
@@ -2592,7 +2838,7 @@ export class BatchListerUI {
     for (const g of this.groups) {
       if (!g.selected) continue;
       selectedGroups += 1;
-      const qty = Math.max(1, Math.min(g.assets.length, g.quantityToSell));
+      const qty = Math.max(1, Math.min(getGroupTotalUnits(g), g.quantityToSell));
       selectedItems += qty;
       const calc = this.getEffectivePrice(g);
       if (calc) {
@@ -2614,15 +2860,7 @@ export class BatchListerUI {
     const totalBuyerCny = centsToCnyYuan(totalBuyer, fx);
     const totalSellerCny = centsToCnyYuan(totalSeller, fx);
     const overallRatio = calculateBalanceRatio(costCoveredCostCny, costCoveredSellerCny);
-    const overallRatioCls = !overallRatio
-      ? ''
-      : overallRatio.ratio <= 0.72
-        ? 'smbl-ratio-good'
-        : overallRatio.ratio <= 0.85
-          ? 'smbl-ratio-mid'
-          : overallRatio.ratio <= 1.0
-            ? 'smbl-ratio-warn'
-            : 'smbl-ratio-bad';
+    const overallRatioCls = getBalanceRatioClass(overallRatio?.ratio, '');
 
     el.innerHTML = `
       <span>已选 <strong>${selectedGroups}</strong> 组 / <strong>${selectedItems}</strong> 件</span>
@@ -2637,37 +2875,8 @@ export class BatchListerUI {
     `;
   }
 
-  private renderLogs(): void {
-    const el = document.getElementById('smbl-log-list');
-    if (!el) return;
-    el.innerHTML = this.logs
-      .map(
-        (l) =>
-          `<div class="smbl-log-item smbl-log-${l.level}">[${l.time}] ${escapeHtml(l.text)}</div>`,
-      )
-      .join('');
-    el.scrollTop = el.scrollHeight;
-  }
-
-  private renderProgress(): void {
-    const wrap = document.getElementById('smbl-progress-wrap');
-    const label = document.getElementById('smbl-progress-label');
-    const count = document.getElementById('smbl-progress-count');
-    const fill = document.getElementById('smbl-progress-fill');
-    if (!wrap || !label || !count || !fill) return;
-
-    const visible = this.isRunningTask !== 'none';
-    wrap.classList.toggle('smbl-visible', visible);
-    if (!visible) return;
-
-    const pct = this.progressTotal > 0 ? Math.min(100, (this.progressCurrent / this.progressTotal) * 100) : 0;
-    label.textContent = this.isPaused ? `已暂停 — ${this.progressLabel}` : this.progressLabel;
-    count.textContent = `${this.progressCurrent} / ${this.progressTotal}`;
-    fill.style.width = `${pct.toFixed(1)}%`;
-  }
-
   private renderTaskControls(): void {
-    const busy = this.isRunningTask !== 'none';
+    const busy = this.task.isBusy;
     const pauseBtn = document.getElementById('smbl-pause-btn') as HTMLButtonElement | null;
     const skipRestBtn = document.getElementById('smbl-skip-rest-btn') as HTMLButtonElement | null;
     const stopBtn = document.getElementById('smbl-stop-btn') as HTMLButtonElement | null;
@@ -2680,10 +2889,10 @@ export class BatchListerUI {
 
     if (pauseBtn) {
       pauseBtn.style.display = busy ? 'inline-flex' : 'none';
-      pauseBtn.textContent = this.isPaused ? '▶ 继续' : '⏸ 暂停';
+      pauseBtn.textContent = this.task.isPaused ? '▶ 继续' : '⏸ 暂停';
     }
     if (skipRestBtn) {
-      skipRestBtn.style.display = busy && this.isResting ? 'inline-flex' : 'none';
+      skipRestBtn.style.display = busy && this.task.isResting ? 'inline-flex' : 'none';
     }
     if (stopBtn) stopBtn.style.display = busy ? 'inline-flex' : 'none';
     if (sellBtn) sellBtn.disabled = busy || this.isScanning;
@@ -2695,7 +2904,7 @@ export class BatchListerUI {
       retryBtn.style.display = !busy && this.failedQueue.length > 0 ? 'inline-flex' : 'none';
       retryBtn.textContent = `🔁 重试失败项 (${this.failedQueue.length})`;
     }
-    this.renderProgress();
+    this.task.renderProgress();
   }
 
   private switchView(view: 'sell' | 'history'): void {
@@ -2711,199 +2920,8 @@ export class BatchListerUI {
     histTab?.classList.toggle('smbl-active', view === 'history');
 
     if (view === 'history') {
-      this.renderHistoryView();
+      this.historyView.render();
     }
-  }
-
-  private renderHistoryTabBadge(): void {
-    const histTab = document.getElementById('smbl-tab-history');
-    if (histTab) {
-      histTab.textContent = `📜 上架记录 (${this.historyRecords.length})`;
-    }
-  }
-
-  private getFilteredHistoryRecords(): ListingHistoryRecord[] {
-    const now = Date.now();
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    const todayTs = startOfToday.getTime();
-
-    return this.historyRecords.filter((r) => {
-      if (this.historyAppFilter !== 'all' && String(r.appid) !== this.historyAppFilter) {
-        return false;
-      }
-      if (this.historyRangeFilter === 'today' && r.timestamp < todayTs) {
-        return false;
-      }
-      if (this.historyRangeFilter === '7d' && r.timestamp < now - 7 * 86400 * 1000) {
-        return false;
-      }
-      if (this.historyRangeFilter === '30d' && r.timestamp < now - 30 * 86400 * 1000) {
-        return false;
-      }
-      if (this.historySearchQuery) {
-        const q = this.historySearchQuery;
-        const hit =
-          r.displayName.toLowerCase().includes(q) ||
-          r.marketHashName.toLowerCase().includes(q) ||
-          r.strategyLabel.toLowerCase().includes(q) ||
-          r.appName.toLowerCase().includes(q);
-        if (!hit) return false;
-      }
-      return true;
-    });
-  }
-
-  private renderHistoryView(): void {
-    this.renderHistoryTabBadge();
-
-    const appSelect = document.getElementById('smbl-hist-app') as HTMLSelectElement | null;
-    if (appSelect) {
-      const appMap = new Map<string, string>();
-      for (const r of this.historyRecords) {
-        const key = String(r.appid);
-        if (!appMap.has(key)) {
-          appMap.set(key, r.appName || `App ${key}`);
-        }
-      }
-      const prevVal = this.historyAppFilter;
-      appSelect.innerHTML = [
-        `<option value="all">全部游戏 (${this.historyRecords.length})</option>`,
-        ...Array.from(appMap.entries()).map(
-          ([id, name]) => `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`,
-        ),
-      ].join('');
-      appSelect.value = appMap.has(prevVal) ? prevVal : 'all';
-      this.historyAppFilter = appSelect.value;
-    }
-
-    const filtered = this.getFilteredHistoryRecords();
-    const stats = computeHistoryStats(filtered);
-
-    const summaryEl = document.getElementById('smbl-hist-summary');
-    if (summaryEl) {
-      const ratioNum = stats.overallBalanceRatio ? Number(stats.overallBalanceRatio) : null;
-      const ratioCls =
-        ratioNum === null
-          ? ''
-          : ratioNum <= 0.72
-            ? 'smbl-ratio-good'
-            : ratioNum <= 0.85
-              ? 'smbl-ratio-mid'
-              : ratioNum <= 1.0
-                ? 'smbl-ratio-warn'
-                : 'smbl-ratio-bad';
-
-      summaryEl.innerHTML = `
-        <span>筛选结果：<strong>${stats.count}</strong> 条（总计 ${this.historyRecords.length} 条）</span>
-        ${
-          stats.cnyCoveredCount > 0
-            ? `<span>累计标价 <strong class="smbl-price-sell">${escapeHtml(formatCnyYuan(stats.totalBuyerCny))}</strong></span>
-               <span>累计实收 <strong class="smbl-price-net">${escapeHtml(formatCnyYuan(stats.totalSellerCny))}</strong></span>`
-            : ''
-        }
-        ${
-          stats.overallBalanceRatio
-            ? `<span>已填成本合计 <strong>${escapeHtml(formatCnyYuan(stats.totalCostCny))}</strong> · 综合余额率 <strong class="${ratioCls}">${stats.overallBalanceRatio}</strong></span>`
-            : ''
-        }
-      `;
-    }
-
-    const pathEl = document.getElementById('smbl-hist-path');
-    if (pathEl) {
-      pathEl.textContent = `本地保存位置：${this.historyStoragePath || '本地存储'}`;
-    }
-
-    const tbody = document.getElementById('smbl-hist-tbody');
-    if (!tbody) return;
-
-    if (filtered.length === 0) {
-      tbody.innerHTML = `
-        <tr>
-          <td colspan="9" class="smbl-empty">
-            ${
-              this.historyRecords.length === 0
-                ? '暂无上架记录。通过本插件成功上架物品后，会自动记录当时的价格、汇率、成本价、余额率与策略。'
-                : '没有匹配当前筛选条件的上架记录。'
-            }
-          </td>
-        </tr>
-      `;
-      return;
-    }
-
-    const displayList = filtered.slice(0, this.historyDisplayLimit);
-    const hiddenCount = filtered.length - displayList.length;
-
-    tbody.innerHTML =
-      displayList
-        .map((r) => {
-          const isNonCny = r.currencyCode !== 'CNY';
-          const ratioNum = r.balanceRatio ? Number(r.balanceRatio) : null;
-          const ratioCls =
-            ratioNum === null
-              ? 'smbl-muted'
-              : ratioNum <= 0.72
-                ? 'smbl-ratio-good'
-                : ratioNum <= 0.85
-                  ? 'smbl-ratio-mid'
-                  : ratioNum <= 1.0
-                    ? 'smbl-ratio-warn'
-                    : 'smbl-ratio-bad';
-          const fxTooltip =
-            isNonCny && r.fxRateToCny !== null
-              ? `当时汇率：1 ${r.currencyCode} = ¥${r.fxRateToCny.toFixed(4)}`
-              : '';
-
-          return `
-            <tr>
-              <td class="smbl-num" style="font-size:11.5px;color:#9bb2c5;">${escapeHtml(formatHistoryDateTime(r.timestamp))}</td>
-              <td><span class="smbl-badge">${escapeHtml(r.appName)}</span></td>
-              <td title="${escapeHtml(`${r.marketHashName} (AssetID: ${r.assetid})`)}">
-                <div class="smbl-item-name" style="color:#e5eef5;">${escapeHtml(r.displayName)}</div>
-              </td>
-              <td style="font-size:11.5px;color:#a7bed3;" title="${escapeHtml(r.strategyLabel)}">${escapeHtml(r.strategyLabel)}</td>
-              <td class="smbl-num" title="${escapeHtml(fxTooltip)}">
-                <div class="smbl-price-sell">${escapeHtml(formatRecordCents(r.buyerPaysCents, r))}</div>
-                ${isNonCny && r.buyerPaysCny !== null ? `<div class="smbl-cny-sub">≈ ${escapeHtml(formatCnyYuan(r.buyerPaysCny))}</div>` : ''}
-              </td>
-              <td class="smbl-num" title="${escapeHtml(fxTooltip)}">
-                <div class="smbl-price-net">${escapeHtml(formatRecordCents(r.sellerReceivesCents, r))}</div>
-                ${isNonCny && r.sellerReceivesCny !== null ? `<div class="smbl-cny-sub">≈ ${escapeHtml(formatCnyYuan(r.sellerReceivesCny))}</div>` : ''}
-              </td>
-              <td class="smbl-num">${r.costPriceCny !== null ? escapeHtml(formatCnyYuan(r.costPriceCny)) : '<span class="smbl-muted">--</span>'}</td>
-              <td class="smbl-num ${ratioCls}">${r.balanceRatio ? escapeHtml(r.balanceRatio) : '--'}</td>
-              <td style="text-align:center;">
-                <button type="button" class="smbl-btn smbl-btn-ghost" data-del-id="${escapeHtml(r.id)}" title="删除此条记录" style="padding:2px 6px;">✕</button>
-              </td>
-            </tr>
-          `;
-        })
-        .join('') +
-      (hiddenCount > 0
-        ? `<tr><td colspan="9" class="smbl-empty" style="padding:12px;">当前已展示 ${displayList.length} 条，剩余 ${hiddenCount} 条 <button type="button" class="smbl-btn" data-load-more-history="1" style="margin-left:8px;">加载更多 (+500 条)</button></td></tr>`
-        : '');
-  }
-
-  private exportHistoryCsv(): void {
-    const filtered = this.getFilteredHistoryRecords();
-    if (filtered.length === 0) {
-      window.alert('当前没有可导出的上架记录。');
-      return;
-    }
-    const csv = buildHistoryCsv(filtered);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const dateTag = new Date().toISOString().slice(0, 10);
-    a.href = url;
-    a.download = `steam-market-listings-${dateTag}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    this.addLog('ok', `已导出 ${filtered.length} 条上架记录为 CSV 文件`);
   }
 
   private renderAll(): void {
@@ -2911,11 +2929,11 @@ export class BatchListerUI {
     this.renderGameTabs();
     this.renderTable();
     this.renderSummary();
-    this.renderLogs();
+    this.logger.renderAll();
     this.renderTaskControls();
-    this.renderHistoryTabBadge();
+    this.historyView.renderTabBadge();
     if (this.activeView === 'history') {
-      this.renderHistoryView();
+      this.historyView.render();
     }
   }
 }

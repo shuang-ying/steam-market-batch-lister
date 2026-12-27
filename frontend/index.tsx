@@ -6,6 +6,7 @@ import {
   ToggleField,
 } from 'millennium';
 import { useEffect, useState } from 'react';
+import { sanitizeSettings } from '../webview/settings';
 import {
   DEFAULT_SETTINGS,
   type CustomPriceMode,
@@ -57,8 +58,7 @@ const SettingsContent = () => {
       .then((raw) => {
         if (!active) return;
         try {
-          const parsed = JSON.parse(raw) as Partial<PluginSettings>;
-          setSettings({ ...DEFAULT_SETTINGS, ...parsed });
+          setSettings(sanitizeSettings(JSON.parse(raw)));
         } catch {
           setSettings(DEFAULT_SETTINGS);
         }
@@ -234,8 +234,8 @@ const SettingsContent = () => {
       />
 
       <SliderField
-        label="高价提醒阈值（元）"
-        description="单件上架价达到该金额时标红并在确认窗口重点提醒（设为 0 关闭提醒）"
+        label="高价提醒阈值（人民币 ¥）"
+        description="单件上架价（非国区自动按实时汇率折算人民币）达到该金额时标红并在确认窗口重点提醒（设为 0 关闭提醒）"
         value={Math.round(settings.highValueThresholdCents / 100)}
         min={0}
         max={1000}
